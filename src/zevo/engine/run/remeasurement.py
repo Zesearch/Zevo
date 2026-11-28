@@ -8,6 +8,7 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import datetime, timezone
 import math
+import logging
 from pathlib import Path
 from uuid import uuid4
 from typing import Any
@@ -18,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from zevo.contracts.configuration import InferenceRunConfig, load_inference_config, inference_execution_contract
 from zevo.contracts.inference import GenerationDiagnostics
 from zevo.contracts.length_calibration import prediction_outputs, repetition_evidence
-from zevo.db.models import Run, ScoreEvent, Ticket, TicketNotice, WorkProduct
+from zevo.db.models import Run, ScoreEvent, Ticket, TicketNotice, WorkProduct, HeartbeatRun
 
 KEY = "token_budget_remeasurements"
 from zevo.contracts.length_calibration import DEFAULT_POLICY, calibration_policy
@@ -314,11 +315,48 @@ async def _fail(session: AsyncSession, run: Run, batch: Batch, reason: str) -> N
     _store(run, batch)
     # No partial scores/configs are promoted. Stop optimization rather than
     # silently proceeding with a known censored comparison or private signal.
-    run.status = "degraded"
     run.halted_reason = "Measurement budget revision could not complete; previous scores retained."
+    live = list((await session.scalars(select(Ticket).where(
+        Ticket.run_id == run.id, Ticket.status.notin_(TERMINAL),
+    ))).all())
+    if live or run.cancel_requested_at is not None:
+        # Use the existing checkpoint-preservation stop path. Ticket cancellation
+        # stops local runners; cancel_requested_at blocks further submissions and
+        # protects resources until rescue completes, then the run is degraded.
+        from zevo.contracts.cancel import CancelWeightsPolicy
+        from zevo.engine.run.cancel_rescue import rescue_request_outcome
+        now = datetime.now(timezone.utc)
+        for ticket in live:
+            ticket.status = "cancelled"
+            ticket.error_message = run.halted_reason
+        heartbeats = list((await session.scalars(select(HeartbeatRun).where(
+            HeartbeatRun.ticket_id.in_([t.id for t in live]),
+            HeartbeatRun.finished_at.is_(None),
+        ))).all())
+        for heartbeat in heartbeats:
+            heartbeat.finished_at = now
+            heartbeat.exit_code = 130
+            heartbeat.error_message = run.halted_reason
+        if run.cancel_requested_at is None:
+            policy = CancelWeightsPolicy()
+            run.cancel_requested_at = now
+            run.cancel_policy = policy.model_dump(mode="json")
+            run.cancel_outcome = rescue_request_outcome(policy, now)
+        run.lifecycle = {**run.lifecycle, "rescue_terminal_status": "degraded"}
+    else:
+        run.status = "degraded"
+        run.finished_at = datetime.now(timezone.utc)
     session.add(TicketNotice(ticket_id=batch["trigger_id"], severity="warning",
                              code="token_budget_remeasurement_failed", body=reason))
     await session.commit()
+    if live:
+        from zevo.engine.run.remote_jobs import cancel_run_remote_jobs
+        try:
+            await cancel_run_remote_jobs(session, live)
+        except Exception:
+            # The durable stop request must survive a transient SSH/provider
+            # failure; checkpoint rescue and resource cleanup retry separately.
+            logging.getLogger(__name__).exception("Could not stop remote work for failed remeasurement %s", batch["id"])
 
 
 async def _start(session: AsyncSession, run: Run, trigger: Ticket, evidence: dict) -> bool:
@@ -420,6 +458,12 @@ async def _plan_retention(session: AsyncSession, run: Run, batch: Batch, affecte
         prefix = "suite" if batch["lane"] == "held_out_test" else "validation_suite"
         scores = (run.holdout or {}).get(f"{prefix}_results", {}).get(key, {})
         previous = next((b for b in reversed(batches(run)) if source.id in replay_ids(b)), None)
+        published = next((b for b in reversed(batches(run))
+                          if b["status"] == "published" and b["lane"] == batch["lane"]
+                          and b["base_model"] == batch["base_model"]
+                          and source.id in replay_ids(b)), None)
+        published_item = next((c for c in (published or {}).get("cohort", [])
+                               if c.get("inference_id") == source.id), {})
         if previous and previous["status"] == "superseded" and any(
             c.get("inference_id") == source.id and c.get("inference_attempt") for c in previous["cohort"]
         ):
@@ -450,6 +494,21 @@ async def _plan_retention(session: AsyncSession, run: Run, batch: Batch, affecte
             if name in scores:
                 original["score"] = deepcopy(scores[name])
             item.setdefault("originals", {}).setdefault(name, original)
+            # A published checkpoint may legitimately retain a smaller budget
+            # than the cohort (e.g. repetition). Unrelated later revisions must
+            # carry that decision, with its exact artifacts and score, forward.
+            prior = published_item.get("retained", {}).get(name, {})
+            if name not in affected and prior and prior.get("score") == scores.get(name):
+                same_assets = all(prior.get("assets", {}).get(role) == asset
+                                  for role, asset in assets.items())
+                try:
+                    same_budget = (inference_execution_contract(load_inference_config(published["configs"][name]))
+                                   == inference_execution_contract(load_inference_config(batch["configs"][name])))
+                except (OSError, ValueError, KeyError):
+                    same_budget = False
+                if same_assets and same_budget and prior.get("evidence") == ev:
+                    retained[name] = deepcopy(prior)
+                    continue
             if name in batch.get("rejected_members", {}):
                 retained[name] = deepcopy(item["originals"][name])
                 retained[name]["reason"] = "ineffective_length_expansion"
@@ -461,10 +520,14 @@ async def _plan_retention(session: AsyncSession, run: Run, batch: Batch, affecte
                 if name in scores:
                     retained[name]["score"] = deepcopy(scores[name])
         item["retained"] = retained
-        item["retained_only"] = (set(names) <= set(scores) and
-                                 set(affected) <= {n for n, v in retained.items() if "score" in v})
-        # If every changed member is exempt, preserve the entire existing point.
-        item["active_members"] = [] if item["retained_only"] else [n for n in names if n not in retained]
+        _refresh_replay_plan(batch, item)
+
+
+def _refresh_replay_plan(batch: Batch, item: dict) -> None:
+    """Every member is either retained or scheduled; never silently drop one."""
+    names = list(batch["configs"])
+    item["active_members"] = [name for name in names if name not in item.get("retained", {})]
+    item["retained_only"] = set(names) <= set(retained_scores(item))
 
 
 def retained_scores(item: dict) -> dict:
@@ -500,6 +563,11 @@ async def _begin_attempt(session: AsyncSession, run: Run, batch: Batch, item: di
 
 
 async def _new_inference(session: AsyncSession, run: Run, batch: Batch, item: dict) -> Ticket:
+    if "active_members" in item:
+        retained = set(item.get("retained", {}))
+        active = set(item["active_members"])
+        if retained & active or retained | active != set(batch["configs"]):
+            raise ValueError("incomplete replay plan: every benchmark must be retained or scheduled")
     source = await session.get(Ticket, item["source_id"])
     payload = deepcopy(item.get("request_payload", source.payload))
     inputs = deepcopy(item.get("request_inputs", source.inputs) or {})
@@ -979,6 +1047,6 @@ async def _restore_ineffective(session: AsyncSession, run: Run, batch: Batch, tr
                     session.add(WorkProduct(ticket_id=item["inference_id"], role=role,
                         path=asset["path"], meta={**asset["meta"], "suite_member_name": name,
                             "restored_original": True, "measurement_revision": batch["id"]}))
-        item["retained_only"] = set(batch["configs"]) <= set(retained_scores(item))
+        _refresh_replay_plan(batch, item)
     await session.flush()
     _store(run, batch)

@@ -165,6 +165,7 @@ class ExecutionEventDTO(BaseModel):
 
 
 class TicketDetail(TicketDTO):
+    remeasurement: bool = False
     measurement_attempt: dict[str, Any] = Field(default_factory=dict)
     measurement_attempts: list[dict[str, Any]] = Field(default_factory=list)
     measurement_members: list[dict[str, str]] | None = None
@@ -1527,12 +1528,13 @@ async def get_ticket(
     from zevo.engine.run.adaptive_training import validation_summary, checkpoint_orchestration_history
     owning_run = await db.get(Run, t.run_id) if t.run_id else None
     mid_training = validation_summary(t, (owning_run.lifecycle or {}) if owning_run else {}, events)
-    from zevo.engine.run.remeasurement import progress_attempts
+    from zevo.engine.run.remeasurement import progress_attempts, is_replay
     attempts = progress_attempts(owning_run, t.id) if owning_run else []
     report = next((v for v in (owning_run.lifecycle or {}).get("generation_reports", [])
                    if v["ticket_id"] == t.id), {}) if owning_run else {}
     base = _to_dto(t)
     return TicketDetail(
+        remeasurement=is_replay(owning_run, t) if owning_run else False,
         measurement_members=(inference_members(owning_run.holdout or {}, t.payload or {}, t.lane,
                                               remeasurement=bool(attempts))
                              if owning_run and t.agent_id == "inference" else None),

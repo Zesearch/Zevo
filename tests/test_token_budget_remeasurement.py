@@ -637,6 +637,7 @@ async def test_repetitive_current_checkpoint_does_not_expand(scenario):
 @pytest.mark.asyncio
 async def test_iteration_two_retains_repetitive_baseline_but_replays_iteration_one(scenario):
     session, run, originals, root = scenario
+    await add_reusable_suite(session, run, originals, root, 'optimization', False)
     await add_looping_outputs(session, originals[0], root)
     run.holdout = {**run.holdout, 'validation_suite_results': {
         f"baseline|0|{originals[0].payload['base_model']}": {
@@ -741,6 +742,7 @@ async def test_replay_input_builders_exclude_retained_primary(scenario):
 @pytest.mark.asyncio
 async def test_previous_iteration_can_be_exempt_too(scenario):
     session, run, originals, root = scenario
+    await add_reusable_suite(session, run, originals, root, 'optimization', False)
     await add_looping_outputs(session, originals[1], root)
     run.holdout = {**run.holdout, 'validation_suite_results': {
         f"trained|1|{originals[1].payload['base_model']}": {
@@ -756,6 +758,7 @@ async def test_previous_iteration_can_be_exempt_too(scenario):
 @pytest.mark.asyncio
 async def test_fully_exempt_baseline_score_survives_publish(scenario, monkeypatch):
     session, run, originals, root = scenario
+    await add_reusable_suite(session, run, originals, root, 'optimization', False)
     await add_looping_outputs(session, originals[0], root)
     run.holdout = {**run.holdout, 'validation_suite_results': {
         f"baseline|0|{originals[0].payload['base_model']}": {
@@ -1378,3 +1381,103 @@ async def test_remeasurement_reuses_evaluation_when_primary_member_changes(scena
     assert len((await session.scalars(select(Ticket).where(Ticket.agent_id == "evaluation"))).all()) == 1
     await rm.advance(session, run.id)
     assert item["evaluation_id"] == old.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('lane', ['optimization', 'held_out_test'])
+@pytest.mark.parametrize('invalidate', ['', 'score', 'budget'])
+async def test_later_revision_inherits_published_repetition_exemption(scenario, lane, invalidate):
+    session, run, originals, root = scenario
+    await add_reusable_suite(session, run, originals, root, lane, True)
+    baseline = originals[0]
+    await add_looping_outputs(session, baseline, root)
+    config = load_inference_config(config_file(root))
+    config.measurement.max_new_tokens = 512
+    expanded = root / 'expanded.json'
+    expanded.write_text(config.model_dump_json())
+    old = {'id': 'first', 'status': 'running', 'lane': lane,
+           'base_model': baseline.payload['base_model'],
+           'configs': {'math': str(expanded), 'qa': str(config_file(root))},
+           'cohort': [{'source_id': baseline.id, 'inference_id': baseline.id}]}
+    await rm._plan_retention(session, run, old, ['math'])
+    assert old['cohort'][0]['retained_only']
+    assert old['cohort'][0]['retained']['math']['reason'] == 'repetition_dominated_truncation'
+    old['status'] = 'published'
+    rm._store(run, old)
+    if invalidate == 'score':
+        holdout = deepcopy(run.holdout)
+        prefix = 'suite' if lane == 'held_out_test' else 'validation_suite'
+        holdout[f'{prefix}_results'][f"baseline|0|{baseline.payload['base_model']}"]['math']['score'] = .99
+        run.holdout = holdout
+    new = deepcopy(old)
+    new.update(id='second', status='running', configs={'math': str(expanded), 'qa': str(expanded)},
+               cohort=[{'source_id': baseline.id, 'inference_id': baseline.id}])
+    if invalidate == 'budget':
+        config.measurement.max_new_tokens = 1024
+        latest = root / 'latest.json'
+        latest.write_text(config.model_dump_json())
+        new['configs']['math'] = str(latest)
+    await rm._plan_retention(session, run, new, ['qa'])
+    item = new['cohort'][0]
+    assert item['active_members'] == (['math', 'qa'] if invalidate else ['qa'])
+    assert ('math' in item['retained']) == (not invalidate)
+    if not invalidate:
+        assert item['retained']['math'] == old['cohort'][0]['retained']['math']
+    # A futile QA trial restores QA, without losing the inherited math decision
+    # or dropping math from the work list when its prior provenance is invalid.
+    await rm._restore_ineffective(session, run, new, item, {'qa': 'repetition_dominated'}, {'qa': {}})
+    assert item['active_members'] == (['math'] if invalidate else [])
+    assert item['retained_only'] == (not invalidate)
+
+
+@pytest.mark.asyncio
+async def test_incomplete_replay_plan_rejected_before_activation(scenario):
+    session, run, originals, root = scenario
+    item = {'source_id': originals[0].id, 'inference_id': originals[0].id,
+            'retained': {'math': {}}, 'active_members': []}
+    with pytest.raises(ValueError, match='every benchmark'):
+        await rm._new_inference(session, run, {'configs': {'math': '', 'qa': ''}}, item)
+    assert originals[0].status == 'succeeded'
+    assert 'inference_attempt' not in item
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('remote_failure', [False, True])
+async def test_failed_revision_stops_live_work_before_checkpoint_rescue(scenario, monkeypatch, remote_failure):
+    from zevo.db.models import HeartbeatRun
+    from zevo.engine.run import remote_jobs
+    from datetime import datetime, timezone
+    session, run, originals, root = scenario
+    train = Ticket(id='live-train', run_id=run.id, agent_id='train', status='running')
+    queued = Ticket(id='queued-eval', run_id=run.id, agent_id='evaluation', status='queued')
+    session.add_all([train, queued])
+    await session.flush()
+    hb = HeartbeatRun(id='live-hb', ticket_id=train.id, agent_id='train', driver='test', model='test', started_at=datetime.now(timezone.utc))
+    session.add(hb)
+    cancelled = []
+    async def cancel(session, tickets):
+        cancelled.extend(t.id for t in tickets)
+        if remote_failure:
+            raise OSError('SSH unavailable')
+        return []
+    monkeypatch.setattr(remote_jobs, 'cancel_run_remote_jobs', cancel)
+    batch = {'id': 'broken', 'status': 'running', 'trigger_id': originals[-1].id, 'cohort': []}
+    await rm._fail(session, run, batch, 'missing diagnostics')
+    assert run.status == 'running'  # existing UI shows preservation in progress
+    assert run.cancel_requested_at is not None
+    assert run.cancel_outcome['status'] == 'pending'
+    assert run.lifecycle['rescue_terminal_status'] == 'degraded'
+    assert train.status == queued.status == 'cancelled'
+    assert hb.finished_at is not None and hb.exit_code == 130
+    assert set(cancelled) == {train.id, queued.id}
+    assert all(t.status == 'succeeded' for t in originals)
+
+    # Repeated handling cannot skip preservation just because tickets are now
+    # cancelled, or reset the deadline and keep a run stopping indefinitely.
+    request_time = run.cancel_requested_at
+    outcome = deepcopy(run.cancel_outcome)
+    await rm._fail(session, run, batch, 'missing diagnostics')
+    assert run.status == 'running'
+    assert run.cancel_requested_at == request_time
+    assert run.cancel_outcome == outcome
+    assert len(cancelled) == 2

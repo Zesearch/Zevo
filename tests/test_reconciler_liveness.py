@@ -40,6 +40,23 @@ from zevo.engine.run.scheduler.reconciler import (
 CUTOFF = 1800
 
 
+@pytest.mark.parametrize("value", [None, "invalid", 0, -1, float("nan"), float("inf"), 1e30])
+def test_invalid_marker_time_falls_back_to_receive_time(value):
+    from zevo.engine.run.scheduler.reconciler import _marker_datetime
+
+    before = dt.datetime.now(dt.timezone.utc)
+    actual = _marker_datetime(value)
+    assert before <= actual <= dt.datetime.now(dt.timezone.utc)
+
+
+def test_marker_time_rejects_implausible_future_clock():
+    from zevo.engine.run.scheduler.reconciler import _marker_datetime
+
+    before = dt.datetime.now(dt.timezone.utc)
+    actual = _marker_datetime((before + dt.timedelta(days=2)).timestamp())
+    assert before <= actual <= dt.datetime.now(dt.timezone.utc)
+
+
 def test_slurm_status_event_parser_accepts_only_the_exact_job() -> None:
     running = _parse_slurm_status_event(
         "ZEVO_SLURM_EVENT_V1|12345|RUNNING||2026-09-03T04:29:00Z",
@@ -206,6 +223,57 @@ async def test_remote_training_markers_restore_and_merge_live_chart_rows(session
     assert progress[0].extras["loss"] == pytest.approx(1.2)
     assert progress[0].extras["eval_loss"] == pytest.approx(0.8)
     assert progress[0].extras["eval_mean_token_accuracy"] == pytest.approx(0.7)
+
+
+@pytest.mark.asyncio
+async def test_multiday_log_replay_preserves_phase_clock_and_progress_order(session, monkeypatch):
+    from zevo.engine.run.scheduler import reconciler
+
+    started = dt.datetime(2026, 11, 25, 17, 0, tzinfo=dt.timezone.utc)
+
+    class Clock(dt.datetime):
+        current = started
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.astimezone(tz)
+
+    monkeypatch.setattr(reconciler, "datetime", Clock)
+    await _mk(session, "train-multiday", started_ago=0)
+    heartbeat = await session.get(HeartbeatRun, "hb-train-multiday")
+    markers = [
+        ("phase", "setup", 0, started),
+        ("phase", "train", 0, started + dt.timedelta(minutes=3)),
+        ("progress", "train", 20, started + dt.timedelta(hours=2)),
+        ("progress", "train", 40, started + dt.timedelta(hours=4)),
+        ("progress", "train", 380, started + dt.timedelta(hours=29)),
+    ]
+
+    async def persist(marker):
+        kind, phase, step, emitted = marker
+        await _persist_slurm_execution_marker(
+            session, ticket_id=heartbeat.ticket_id, heartbeat=heartbeat,
+            kind=kind, phase=phase, attempt_id="same-training-process",
+            payload={"t": emitted.timestamp(), "step": step, "total": 500,
+                     "loss": -0.002},
+        )
+        await session.commit()
+
+    # Receive live events, then replay the same log after a scheduler reconnect.
+    for marker in markers:
+        Clock.current = marker[3]
+        await persist(marker)
+    for days in (2, 7):
+        Clock.current = started + dt.timedelta(days=days)
+        for marker in markers:
+            await persist(marker)
+
+        rows = (await session.scalars(select(ExecutionEvent).where(
+            ExecutionEvent.ticket_id == heartbeat.ticket_id,
+        ).order_by(ExecutionEvent.ts))).all()
+        assert len(rows) == len(markers)  # no duplicate phase starts
+        assert [(row.event_type, row.phase, row.current_step,
+                 row.ts.replace(tzinfo=dt.timezone.utc)) for row in rows] == markers
 
 
 @pytest.mark.asyncio
