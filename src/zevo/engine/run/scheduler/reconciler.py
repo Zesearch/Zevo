@@ -185,7 +185,7 @@ def _slurm_telemetry_path(meta: dict[str, Any]) -> str:
 
 
 def _marker_datetime(value: object) -> datetime:
-    """Use a sane emitter timestamp, otherwise the scheduler receive time."""
+    """Preserve event time across log replays, including multi-day workloads."""
     now = datetime.now(timezone.utc)
     if value is None:
         return now
@@ -193,7 +193,11 @@ def _marker_datetime(value: object) -> datetime:
         emitted = datetime.fromtimestamp(float(value), timezone.utc)
     except (TypeError, ValueError, OverflowError, OSError):
         return now
-    return emitted if abs((now - emitted).total_seconds()) <= 86400 else now
+    # Reconnecting tails stdout from the beginning. Old markers are still
+    # valid: replacing their timestamps with receive time resets the UI's
+    # phase clock and moves early progress readings after later steps.
+    # Keep rejecting unset/pre-epoch values and implausible future clocks.
+    return emitted if emitted.timestamp() > 0 and (emitted - now).total_seconds() <= 86400 else now
 
 
 async def _persist_slurm_execution_marker(

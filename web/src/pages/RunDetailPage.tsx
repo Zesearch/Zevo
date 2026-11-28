@@ -1,3 +1,4 @@
+import { ticketCardLabel } from "../lib/ticketCardLabel";
 import { operationCaption, stageAttemptLabel, withRepairLabel } from "../lib/stageLabels";
 import { withOrchestratorRepairLabel } from "../lib/orchestratorLabel";
 import { ExecutionPhase } from "../components/ExecutionPhase";
@@ -105,14 +106,8 @@ function TicketCard({ ticketId }: { ticketId: string }) {
   const nav = useNavigate();
   if (!t) return null;
 
-  // `<agent>-<run8>-<nnn>`, or `<agent>-<nnn>` for ids issued before numbering
-  // was scoped to the run. The prefix is the station that did the work and the
-  // trailing number is the serial; the run segment in the middle is what makes
-  // the id unique across runs and says nothing on a slip that is already inside
-  // one run, so it is dropped. Without that it read "DATA-D83476D1".
-  const m = /^(.*?)(?:-[0-9a-f]{8})?-(\d+)$/.exec(t.id);
-  const series = (m ? m[1] : t.agent_id).toUpperCase();
-  const serial = m ? m[2] : "";
+  const { series, serial } = ticketCardLabel(t);
+  const remeasured = !!(t.remeasurement || t.measurement_attempts?.length || t.measurement_attempt?.revision);
 
   const tone = statusToneFor(t.status);
   const [date, time] = fmtDate(t.updated_at).split(", ");
@@ -139,7 +134,7 @@ function TicketCard({ ticketId }: { ticketId: string }) {
           ))}
         </div>
         <div className="mt-0.5 font-mono text-[1.6rem] leading-none text-ink tabular-nums">
-          {serial || t.id}
+          {serial}
         </div>
 
         {/* Status, stamped in the colour of the issuing desk */}
@@ -147,6 +142,15 @@ function TicketCard({ ticketId }: { ticketId: string }) {
           <span className={`h-1.5 w-1.5 rounded-full ${tone.dot}`} />
           {t.status}
         </div>
+
+        {remeasured && (
+          <div
+            className="mt-1 font-mono text-2xs uppercase tracking-[0.12em] text-dim"
+            title="This ticket has a length remeasurement attempt. Updated reflects its latest activity."
+          >
+            {t.status === "succeeded" ? "remeasured" : "remeasurement"}
+          </div>
+        )}
 
         {/* Tear line, then the stamp */}
         <div className="mt-3 w-full border-t border-dashed border-hair" />

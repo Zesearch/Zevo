@@ -581,6 +581,7 @@ export type CheckpointOrchestrationDTO = {
 };
 
 export type TicketDetail = TicketDTO & {
+  remeasurement?: boolean;
   measurement_attempt?: { revision?: string; started_at?: string; active_members?: string[] };
   measurement_attempts?: { revision?: string; started_at?: string; active_members?: string[] }[];
   measurement_members?: { id: string; name: string }[] | null;
