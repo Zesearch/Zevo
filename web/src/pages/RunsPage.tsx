@@ -220,12 +220,12 @@ export function RunsPage() {
   );
 
   const { data, mutate, error: loadError, isLoading } = useSWR(
-    `/api/runs?limit=${pageSize}&offset=${page * pageSize}`
+    `/api/runs?compact=true&limit=${pageSize}&offset=${page * pageSize}`
       + `&q=${encodeURIComponent(query.trim())}&sort=${sort}&order=${order}&group=${group}&${filters}`,
     fetchPage,
     // keepPreviousData holds the old rows while the next page loads, so paging
     // doesn't flash an empty table every three seconds of polling.
-    { refreshInterval: 3000, keepPreviousData: true },
+    { refreshInterval: 10000, keepPreviousData: true },
   );
 
   // Only while grouping: the header needs the whole task's count, and the page
@@ -236,11 +236,11 @@ export function RunsPage() {
   // The picker covers the entire catalogue, independent of search and paging.
   const { data: allTasks, error: taskOptionsError, isLoading: tasksLoading, mutate: retryTasks } = useSWR<Record<string, number>>(
     grouped ? "/api/runs/task-counts" : null,
-    { refreshInterval: 3000 },
+    { refreshInterval: 10000 },
   );
   const { data: statusCounts, error: statusOptionsError, isLoading: statusesLoading, mutate: retryStatuses } = useSWR<Record<string, number>>(
     groupedByStatus ? "/api/runs/status-counts" : null,
-    { refreshInterval: 3000 },
+    { refreshInterval: 10000 },
   );
 
   const runs = data?.items ?? [];

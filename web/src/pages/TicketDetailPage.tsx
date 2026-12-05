@@ -1,5 +1,6 @@
+import { runRefreshInterval, ticketRefreshInterval } from "../lib/polling";
 import { stageAttemptLabel } from "../lib/stageLabels";
-import { GenerationReport } from "../components/GenerationReport";
+import { LazyGenerationReport } from "../components/LazyGenerationReport";
 import { trainingActivity } from "../lib/trainingTelemetry";
 import { useEffect, useMemo, useState } from "react";
 import useSWR from "swr";
@@ -34,17 +35,17 @@ export function TicketDetailPage() {
     else navigate("/runs");
   };
   const { data: tk, error, mutate } = useSWR<TicketDetail>(
-    `/api/tickets/${encodeURIComponent(ticketId)}`,
-    { refreshInterval: 3000 }
+    `/api/tickets/${encodeURIComponent(ticketId)}?include_generation_report=false`,
+    { refreshInterval: ticketRefreshInterval }
   );
   const { data: heartbeats = [] } = useSWR<HeartbeatDTO[]>(
     ticketId ? `/api/heartbeats?ticket_id=${encodeURIComponent(ticketId)}&limit=200` : null,
-    { refreshInterval: 3000 }
+    { refreshInterval: ticketRefreshInterval(tk) }
   );
   const { data: runInstructions = [] } = useSWR<RunInstructionDTO[]>(
     tk && ["evaluation", "train"].includes(tk.agent_id) && tk.lane === "optimization" && tk.run_id
       ? `/api/runs/${encodeURIComponent(tk.run_id)}/instructions` : null,
-    { refreshInterval: 3000 },
+    { refreshInterval: ticketRefreshInterval(tk) },
   );
   // For an orchestrate ticket, label each heartbeat tab with the child ticket
   // that wake emitted (so the transcript tabs line up with the "Emitted by
@@ -55,8 +56,8 @@ export function TicketDetailPage() {
   // Fetched for every ticket, not just orchestrate ones: the emitted-children
   // panel reads the parent Run.
   const { data: runForHb } = useSWR<RunDetail>(
-    tk?.run_id ? `/api/runs/${encodeURIComponent(tk.run_id)}` : null,
-    { refreshInterval: 3000 }
+    tk?.run_id ? `/api/runs/${encodeURIComponent(tk.run_id)}?compact=true` : null,
+    { refreshInterval: runRefreshInterval }
   );
   // How many orchestrate tickets this run has. Newer runs use ONE ticket for the
   // whole run (all wakes reuse it), so its transcript == the whole run; older
@@ -306,7 +307,7 @@ export function TicketDetailPage() {
       {/* Overview: what it reached, then what it did to get there — the steps
           are read off the transcript below, so they cannot disagree with it. */}
       <Section title="Overview" className="mt-6">
-        <GenerationReport report={tk.generation_report} />
+        {["inference", "evaluation"].includes(tk.agent_id) && <LazyGenerationReport ticketId={tk.id} status={tk.status} />}
         <StepTimeline
           events={events}
           executionEvents={tk.execution_events || []}
@@ -513,7 +514,7 @@ function EmittedTicketsPanel({
     displayChildId
       ? `/api/tickets/${encodeURIComponent(displayChildId)}`
       : null,
-    { refreshInterval: 3000 },
+    { refreshInterval: ticketRefreshInterval },
   );
 
   // Group the emitted child tickets by iteration, in display order.

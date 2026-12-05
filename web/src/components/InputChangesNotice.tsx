@@ -30,7 +30,7 @@ function Value({ value, side, lines, timestamp }: { value: unknown; side: "befor
 function ChangesDialog({ runId, onClose }: { runId: string; onClose: () => void }) {
   const { id, ref } = useDialogFocus(true, onClose, 100);
   const { data, error, mutate } = useSWR<{ changes: ChangeDetails[] }>(
-    `/runs/${encodeURIComponent(runId)}/input-changes`, api,
+    `/runs/${encodeURIComponent(runId)}/input-changes?compact=true`, api,
     { revalidateOnFocus: false },
   );
   return createPortal(<DialogOwner.Provider value={id}>

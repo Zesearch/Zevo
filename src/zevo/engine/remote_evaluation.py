@@ -271,6 +271,9 @@ async def run_remote(inp: EvaluationTaskInput, workspace_dir: str, event_sink=No
                     ]
                     event_sink({'type': 'progress', 'payload': {
                         'owner': inp.ticket_id, 'phase': 'completed',
+                        **({'execution_id': contract.bookkeeping_row_id,
+                            'execution_purpose': 'workload'}
+                           if contract.bookkeeping_row_id else {}),
                         'step': len(members), 'total': len(members),
                         'benchmark_total': len(members), 'active_benchmarks': [],
                         'completed_benchmarks': [

@@ -1481,3 +1481,157 @@ async def test_failed_revision_stops_live_work_before_checkpoint_rescue(scenario
     assert run.cancel_requested_at == request_time
     assert run.cancel_outcome == outcome
     assert len(cancelled) == 2
+
+
+def test_current_report_lists_all_members_and_keeps_old_examples_scoped(tmp_path):
+    path = str(config_file(tmp_path))
+    old_ev = {"fraction": .12, "max_new_tokens": 4096,
+              "examples": [{"beginning": "old", "ending": "repeat"}]}
+    item = {"source_id": "infer", "inference_id": "infer", "inference_attempt": {"revision": "new"},
+            "originals": {"olympiad": {"evidence": {"fraction": .04}}},
+            "retained": {"aime": {"reason": "previous_length_expansion_ineffective",
+                "evidence": {}, "previous_trial": {"evidence": old_ev}}}}
+    batch = {"id": "new", "status": "running", "configs": {"aime": path, "olympiad": path},
+             "cohort": [item]}
+    run = Run(lifecycle={rm.KEY: [batch], "generation_reports": [
+        {"ticket_id": "infer", "revision": "old", "benchmarks": {"aime": old_ev}}]})
+    ticket = Ticket(id="infer", lane="held_out_test", status="running")
+    report = rm.generation_report_for_ticket(run, ticket)
+    assert report["revision"] == "new"
+    assert set(report["benchmarks"]) == {"aime", "olympiad"}
+    assert report["benchmarks"]["aime"]["status"] == "retained"
+    assert report["benchmarks"]["aime"]["examples"] == old_ev["examples"]
+    assert report["benchmarks"]["aime"]["evidence_scope"] == "previous"
+    assert report["benchmarks"]["olympiad"]["status"] == "running"
+    current = {"fraction": .01, "examples": [{"beginning": "new", "ending": "answer"}]}
+    item["measurement_evidence"] = {"olympiad": current}
+    report = rm.generation_report_for_ticket(run, ticket)
+    assert report["benchmarks"]["olympiad"]["status"] == "completed"
+    assert report["benchmarks"]["olympiad"]["evidence_scope"] == "current"
+    assert report["benchmarks"]["olympiad"]["examples"] == current["examples"]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_failed_trial_reuse_requires_exact_checkpoint_inputs_and_budget(tmp_path, legacy):
+    path = str(config_file(tmp_path))
+    config = load_inference_config(path)
+    item = {"source_id": "infer", "inference_id": "infer",
+            "request_inputs": {"checkpoint": {"work_product_id": "weights-1"}},
+            "request_payload": {"scoring_set": "questions-1"}}
+    ev = {"fraction": .12, "max_new_tokens": config.measurement.max_new_tokens}
+    previous = {"id": "old", "status": "published", "lane": "held_out_test", "base_model": "model",
+                "trigger_id": "infer", "cohort": [deepcopy(item)], "configs": {"aime": path},
+                "rejected_members": {"aime": "repetition_dominated"}, "rejected_evidence": {"aime": ev}}
+    if not legacy:
+        previous["rejected_trials"] = {"aime": {**deepcopy(item), "reason": "repetition_dominated",
+            "contract": rm.inference_execution_contract(config), "evidence": ev}}
+    batch = {"id": "new", "lane": "held_out_test", "base_model": "model",
+             "affected": ["aime"], "configs": {"aime": path}}
+    run = Run(lifecycle={rm.KEY: [previous]})
+    assert rm.matching_rejected_trial(run, batch, item, "aime")["revision"] == "old"
+    changed = deepcopy(item)
+    changed["request_inputs"]["checkpoint"]["work_product_id"] = "weights-2"
+    assert not rm.matching_rejected_trial(run, batch, changed, "aime")
+    changed = deepcopy(item)
+    changed["request_payload"]["scoring_set"] = "questions-2"
+    assert not rm.matching_rejected_trial(run, batch, changed, "aime")
+    config.measurement.max_new_tokens *= 2
+    new_path = tmp_path / "larger.json"
+    new_path.write_text(config.model_dump_json())
+    batch["configs"]["aime"] = str(new_path)
+    assert not rm.matching_rejected_trial(run, batch, item, "aime")
+
+
+def test_historical_report_is_updated_even_below_truncation_threshold():
+    run = Run(lifecycle={})
+    ticket = Ticket(id="history", lane="held_out_test", iteration=4)
+    batch = {"id": "current", "trigger_id": "other", "rejected_members": {"aime": "no_improvement"},
+             "rejected_evidence": {"aime": {"fraction": .9}}}
+    rm.record_generation_report(run, ticket, {"olympiad": {"fraction": 0}}, batch=batch)
+    report = run.lifecycle["generation_reports"][0]
+    assert report["benchmarks"] == {"olympiad": {"fraction": 0}}
+    assert report["revision"] == "current"
+    assert report["retained_original"] == {}
+
+
+@pytest.mark.asyncio
+async def test_previous_futile_trial_removes_member_from_replay_plan(scenario):
+    session, run, originals, root = scenario
+    await add_reusable_suite(session, run, originals, root, 'held_out_test', True)
+    source = originals[-1]
+    original_path = str(root / 'inference_config.yaml')
+    expanded = rm.enlarged_config(load_inference_config(original_path), {})
+    expanded_path = root / 'expanded.json'
+    expanded_path.write_text(expanded.model_dump_json())
+    item = {'source_id': source.id, 'inference_id': source.id,
+            'request_inputs': deepcopy(source.inputs), 'request_payload': deepcopy(source.payload)}
+    prior = {'id': 'old-futile', 'status': 'published', 'lane': source.lane,
+             'base_model': source.payload['base_model'], 'trigger_id': source.id,
+             'cohort': [deepcopy(item)], 'configs': {'math': original_path, 'qa': original_path},
+             'rejected_members': {'math': 'repetition_dominated'},
+             'rejected_evidence': {'math': {'max_new_tokens': expanded.measurement.max_new_tokens,
+                                          'fraction': .12}}}
+    run.lifecycle = {**(run.lifecycle or {}), rm.KEY: [prior]}
+    batch = {**deepcopy(prior), 'id': 'new', 'status': 'running',
+             'affected': ['math'], 'configs': {'math': str(expanded_path), 'qa': original_path},
+             'cohort': [item], 'rejected_members': {}, 'rejected_evidence': {}}
+    await rm._plan_retention(session, run, batch, ['math'])
+    assert item['retained']['math']['reason'] == 'previous_length_expansion_ineffective'
+    assert item['active_members'] == []
+    assert item['retained_only']
+    # Nonrepetitive datasets also have their own available output samples.
+    evidence = await rm._evidence(session, run, source)
+    assert evidence['qa']['examples'][0]['beginning'] == 'answer'
+
+
+@pytest.mark.parametrize('lane', ['held_out_test', 'optimization'])
+@pytest.mark.parametrize('legacy', [False, True])
+def test_rejected_trial_matches_verified_primary_member_rebinding(tmp_path, monkeypatch, lane, legacy):
+    path = str(config_file(tmp_path))
+    config = load_inference_config(path)
+    members = [{'name': n, 'public': f'/{n}/questions.jsonl',
+                'sample_submission': f'/{n}/sample.csv', 'inference_query': f'{n} prompt',
+                'inference_data_profile': f'/{n}/profile.json'} for n in ('gsm8k', 'aime')]
+    monkeypatch.setattr(rm, '_suite', lambda run, lane: members)
+    def request(n, binding_ids):
+        member = next(m for m in members if m['name'] == n)
+        return {'source_id': 'infer', 'inference_id': 'infer',
+                'request_inputs': {'checkpoint': {'work_product_id': 'weights-1'},
+                    'predict_script': {'path': '/predict.py'},
+                    'inference_data_profile': {'path': member['inference_data_profile'],
+                        'artifact_role': 'inference_data_profile', **binding_ids}},
+                'request_payload': {'test_set_name': n if lane == 'held_out_test' else 'validation:' + n,
+                    'scoring_set': member['public'], 'sample_submission': member['sample_submission'],
+                    'configuration_pins': {'inference_config': {'inference_query': member['inference_query']}}}}
+    old = request('gsm8k', {'work_product_id': 'profile-id', 'source_ticket_id': 'data'})
+    current = request('aime', {})
+    ev = {'fraction': .12, 'max_new_tokens': config.measurement.max_new_tokens}
+    prior = {'id': 'old', 'status': 'published', 'lane': lane, 'base_model': 'model',
+             'trigger_id': 'infer', 'cohort': [old], 'configs': {'aime': path},
+             'rejected_members': {'aime': 'repetition_dominated'}, 'rejected_evidence': {'aime': ev}}
+    if not legacy:
+        prior['rejected_trials'] = {'aime': {**deepcopy(old), 'reason': 'repetition_dominated',
+            'contract': rm.inference_execution_contract(config), 'evidence': ev}}
+    run = Run(lifecycle={rm.KEY: [prior]})
+    batch = {'id': 'new', 'lane': lane, 'base_model': 'model', 'affected': ['aime'], 'configs': {'aime': path}}
+    before = deepcopy(current)
+    assert rm.matching_rejected_trial(run, batch, current, 'aime')['revision'] == 'old'
+    assert current == before
+    # Only engine-owned bindings verified against the suite may be normalized.
+    for field, value in [('scoring_set', '/different/questions.jsonl'),
+                         ('sample_submission', '/different/sample.csv'), ('test_set_name', 'unknown')]:
+        changed = deepcopy(current)
+        changed['request_payload'][field] = value
+        assert not rm.matching_rejected_trial(run, batch, changed, 'aime'), field
+    for field in ('checkpoint', 'predict_script', 'inference_data_profile'):
+        changed = deepcopy(current)
+        changed['request_inputs'][field]['path'] = '/different'
+        assert not rm.matching_rejected_trial(run, batch, changed, 'aime'), field
+    changed = deepcopy(current)
+    changed['request_payload']['configuration_pins']['inference_config']['inference_query'] = 'custom prompt'
+    assert not rm.matching_rejected_trial(run, batch, changed, 'aime')
+    config.measurement.max_new_tokens *= 2
+    changed_path = tmp_path / 'changed.json'
+    changed_path.write_text(config.model_dump_json())
+    batch['configs']['aime'] = str(changed_path)
+    assert not rm.matching_rejected_trial(run, batch, current, 'aime')

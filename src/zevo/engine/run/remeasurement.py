@@ -6,6 +6,7 @@ stay frozen. Results remain private until every checkpoint has been rescored.
 from __future__ import annotations
 
 from copy import deepcopy
+import csv
 from datetime import datetime, timezone
 import math
 import logging
@@ -288,9 +289,18 @@ async def _evidence(session: AsyncSession, run: Run, ticket: Ticket) -> dict[str
                     evidence[name]["repetition"] = repetition_evidence(records, outputs)
                     evidence[name]["max_new_tokens"] = config.measurement.max_new_tokens
                     repeated = evidence[name]["repetition"].get("repetitive_row_indices", [])
+                    sample_indices = list(dict.fromkeys([*repeated, *outputs]))[:3]
+                    if len(sample_indices) < 3:
+                        with open(pred.path, newline="", encoding="utf-8") as handle:
+                            for index, row in enumerate(csv.DictReader(handle)):
+                                if index not in sample_indices:
+                                    outputs[index] = row[column]
+                                    sample_indices.append(index)
+                                if len(sample_indices) == 3:
+                                    break
                     evidence[name]["examples"] = [
                         {"row_index": index, "beginning": outputs[index][:300], "ending": outputs[index][-700:]}
-                        for index in repeated[:3] if index in outputs
+                        for index in sample_indices if index in outputs
                     ]
                     from hashlib import sha256
                     digest = sha256()
@@ -512,6 +522,12 @@ async def _plan_retention(session: AsyncSession, run: Run, batch: Batch, affecte
             if name in batch.get("rejected_members", {}):
                 retained[name] = deepcopy(item["originals"][name])
                 retained[name]["reason"] = "ineffective_length_expansion"
+                continue
+            failed_trial = matching_rejected_trial(run, batch, item, name)
+            if failed_trial and name in scores:
+                retained[name] = {**deepcopy(original), "score": deepcopy(scores[name]),
+                                  "reason": "previous_length_expansion_ineffective",
+                                  "previous_trial": failed_trial}
                 continue
             if unchanged or exempt:
                 retained[name] = {"reason": "unchanged_configuration" if unchanged else "repetition_dominated_truncation",
@@ -813,6 +829,10 @@ async def advance(session: AsyncSession, run_id: str, *, lane: str | None = None
                 # The next plan must start from the attempted budgets while
                 # selecting the same original cohort, not partial replay rows.
                 return await _retry(session, run, batch, evidence, expandable)
+            item["measurement_evidence"] = deepcopy(evidence)
+            record_generation_report(run, inference, evidence, batch=batch)
+            _store(run, batch)
+            await session.commit()
             if item.get("retained_only"):
                 continue
             evaluation = await session.get(Ticket, item["evaluation_id"]) if item.get("evaluation_id") else None
@@ -1002,16 +1022,142 @@ def validation_generation_reports(run: Run) -> list[dict]:
                      if report.get("lane") == "optimization"])
 
 
+def _replay_request_identity(run: Run, lane: str, item: dict) -> tuple[dict, dict]:
+    """Remove only primary-member bindings verified against the frozen suite.
+
+    A replay may choose another primary member for the same multi-member
+    ticket. The per-member execution contract is compared separately; model,
+    script, device and any unrecognized overrides must still match exactly.
+    """
+    inputs = deepcopy(item.get("request_inputs") or {})
+    payload = deepcopy(item.get("request_payload") or {})
+    primary = str(payload.get("test_set_name") or "")
+    if lane != "held_out_test" and primary.startswith("validation:"):
+        primary = primary[len("validation:"):]
+    member = next((m for m in _suite(run, lane) if m["name"] == primary), None)
+    if not member:
+        return inputs, payload
+    payload.pop("test_set_name", None)
+    for field, expected in (("scoring_set", member.get("public")),
+                            ("sample_submission", member.get("sample_submission"))):
+        if expected and payload.get(field) == expected:
+            payload.pop(field)
+    pins = payload.get("configuration_pins", {})
+    inference_pins = pins.get("inference_config", {})
+    if member.get("inference_query") and inference_pins.get("inference_query") == member["inference_query"]:
+        inference_pins.pop("inference_query")
+    if not inference_pins:
+        pins.pop("inference_config", None)
+    if not pins:
+        payload.pop("configuration_pins", None)
+    profile = inputs.get("inference_data_profile", {})
+    if (member.get("inference_data_profile")
+            and profile.get("path") == member["inference_data_profile"]
+            and profile.get("artifact_role") == "inference_data_profile"
+            and set(profile) <= {"path", "artifact_role", "source_ticket_id", "work_product_id"}):
+        inputs.pop("inference_data_profile")
+    return inputs, payload
+
+
+def matching_rejected_trial(run: Run, batch: Batch, item: dict, name: str) -> dict:
+    """Only reuse a failed trial for the exact source, inputs and execution contract."""
+    if name not in batch.get("affected", []):
+        return {}
+    try:
+        contract = inference_execution_contract(load_inference_config(batch["configs"][name]))
+    except (OSError, ValueError, KeyError):
+        return {}
+    for previous in reversed(batches(run)):
+        if previous["id"] == batch["id"] or previous["status"] != "published":
+            continue
+        if previous["lane"] != batch["lane"] or previous["base_model"] != batch["base_model"]:
+            continue
+        trial = previous.get("rejected_trials", {}).get(name, {})
+        if not trial and name in previous.get("rejected_members", {}):
+            # Legacy revisions restored the original config, but kept the
+            # attempted token budget in their rejection evidence. This engine
+            # changes only that budget; reconstruct the exact trial contract.
+            origin = next((i for i in previous.get("cohort", [])
+                           if i["source_id"] == previous.get("trigger_id")), {})
+            ev = previous.get("rejected_evidence", {}).get(name, {})
+            tokens = ev.get("max_new_tokens")
+            if not origin or not isinstance(tokens, int) or isinstance(tokens, bool) or tokens <= 0:
+                continue
+            try:
+                config = load_inference_config(previous["configs"][name])
+                config.measurement.max_new_tokens = tokens
+            except (OSError, ValueError, KeyError):
+                continue
+            trial = {"source_id": origin["source_id"],
+                     "request_inputs": origin.get("request_inputs"),
+                     "request_payload": origin.get("request_payload"),
+                     "contract": inference_execution_contract(config),
+                     "reason": previous["rejected_members"][name], "evidence": ev}
+        if (trial.get("source_id") == item["source_id"]
+                and _replay_request_identity(run, batch["lane"], trial)
+                    == _replay_request_identity(run, batch["lane"], item)
+                and trial.get("contract") == contract):
+            return {"revision": previous["id"], "reason": trial["reason"],
+                    "evidence": deepcopy(trial["evidence"])}
+    return {}
+
+
+def generation_report_for_ticket(run: Run, ticket: Ticket) -> dict:
+    """Project current per-member state without presenting an old report as live."""
+    old = next((deepcopy(v) for v in (run.lifecycle or {}).get("generation_reports", [])
+                if v["ticket_id"] == ticket.id), {})
+    batch = next((b for b in reversed(batches(run)) if ticket.id in replay_ids(b)), None)
+    if not batch:
+        return old
+    item = next(i for i in batch["cohort"] if ticket.id in
+                (i.get("inference_id"), i.get("evaluation_id")))
+    members = {}
+    for name, path in batch.get("configs", {}).items():
+        retained = item.get("retained", {}).get(name)
+        current = item.get("measurement_evidence", {}).get(name)
+        previous = item.get("originals", {}).get(name, {}).get("evidence", {})
+        if old.get("revision") != batch["id"]:
+            previous = old.get("benchmarks", {}).get(name, previous)
+        status = "waiting"
+        reason = ""
+        if retained:
+            status, reason = "retained", retained.get("reason", "")
+            previous = retained.get("previous_trial", {}).get("evidence", retained.get("evidence", previous))
+            if item["source_id"] == batch.get("trigger_id") and name in batch.get("rejected_evidence", {}):
+                previous = batch["rejected_evidence"][name]
+        elif current:
+            status = "completed"
+        elif batch["status"] == "published":
+            status = "completed"
+        elif batch["status"] in {"failed", "superseded"}:
+            status = batch["status"]
+        elif batch["status"] == "paused":
+            status = "paused"
+        elif item.get("inference_attempt"):
+            status = "failed" if ticket.status in {"failed", "cancelled"} else "running"
+        try:
+            tokens = load_inference_config(path).measurement.max_new_tokens
+        except (OSError, ValueError):
+            tokens = None
+        evidence = deepcopy(current if current and not retained else previous)
+        members[name] = {**evidence, "status": status, "reason": reason,
+                         "evidence_scope": "current" if current and not retained else "previous",
+                         "planned_max_new_tokens": tokens}
+    return {"ticket_id": ticket.id, "lane": ticket.lane, "revision": batch["id"],
+            "benchmarks": members, "batch_status": batch["status"]}
+
+
 def record_generation_report(run: Run, ticket: Ticket, evidence: dict, *, batch: dict | None = None) -> None:
-    problematic = {name: deepcopy(ev) for name, ev in evidence.items()
-                   if ev.get("fraction", 0) > ev.get("truncation_target", THRESHOLD)}
-    problematic.update(deepcopy((batch or {}).get("rejected_evidence", {})))
+    problematic = deepcopy(evidence)
+    trigger = batch and ticket.id == batch.get("trigger_id")
+    if trigger:
+        problematic.update(deepcopy(batch.get("rejected_evidence", {})))
     if not problematic and not batch:
         return
     report = {"ticket_id": ticket.id, "iteration": ticket.iteration, "lane": ticket.lane,
               "benchmarks": problematic, "revision": (batch or {}).get("id", ""),
               "budget_trials": deepcopy((batch or {}).get("budget_progress", [])),
-              "retained_original": deepcopy((batch or {}).get("rejected_members", {})),
+              "retained_original": deepcopy(batch.get("rejected_members", {})) if trigger else {},
               "diagnosis": "Observed generation truncation/repetition; not proof of a training defect.",
               "next_step": "Check prompt alignment, training conversation boundaries and stop behavior using Validation evidence."}
     reports = deepcopy((run.lifecycle or {}).get("generation_reports", []))
@@ -1028,6 +1174,13 @@ async def _restore_ineffective(session: AsyncSession, run: Run, batch: Batch, tr
             original = item.get("originals", {}).get(name)
             if not original or len(original.get("assets", {})) != 3:
                 raise ValueError(f"cannot restore original measurement for {name!r}")
+        batch.setdefault("rejected_trials", {})[name] = {
+            "source_id": trigger_item["source_id"],
+            "request_inputs": deepcopy(trigger_item.get("request_inputs")),
+            "request_payload": deepcopy(trigger_item.get("request_payload")),
+            "contract": inference_execution_contract(load_inference_config(batch["configs"][name])),
+            "reason": rejected[name], "evidence": deepcopy(evidence[name]),
+        }
         batch["configs"][name] = trigger_item["originals"][name]["config_path"]
     batch.setdefault("rejected_members", {}).update(rejected)
     batch.setdefault("rejected_evidence", {}).update({name: deepcopy(evidence[name]) for name in rejected})

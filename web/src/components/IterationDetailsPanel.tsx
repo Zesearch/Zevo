@@ -1,3 +1,4 @@
+import { runRefreshInterval } from "../lib/polling";
 import { useMemo, useState } from "react";
 import useSWR from "swr";
 import { ChevronRight, X } from "lucide-react";
@@ -138,7 +139,7 @@ function benchmarkPerformance(
 export function IterationDetailsPanel({ run }: { run: RunDetail }) {
   const { data: artifacts = [], error } = useSWR<Artifact[]>(
     `/api/runs/${encodeURIComponent(run.id)}/artifacts`,
-    { refreshInterval: 5000 },
+    { refreshInterval: runRefreshInterval(run) },
   );
   const [selection, setSelection] = useState<Selection | null>(null);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());

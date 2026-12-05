@@ -1,0 +1,144 @@
+"""Dashboard reads stay bounded without losing results or visibility boundaries."""
+from datetime import datetime, timezone
+
+import pytest
+import pytest_asyncio
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from zevo.api.database import get_db
+from zevo.api.routers.shared import runs, tickets
+from zevo.db.models import Base, Run, Ticket
+
+
+@pytest_asyncio.fixture
+async def client(monkeypatch):
+    engine = create_async_engine('sqlite+aiosqlite:///:memory:')
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    async with async_sessionmaker(engine, expire_on_commit=False)() as db:
+        db.add(Run(
+            id='large', metric='accuracy', task_name='test', status='success',
+            started_at=datetime.now(timezone.utc), finished_at=datetime.now(timezone.utc),
+            lifecycle={'token_budget_remeasurements': [{'status': 'published', 'cohort': [{'inference_id': 'infer-001'}],
+                        'samples': 'x' * 2_000_000}], 'model_save_policy': {'destination': 'saved'}},
+            holdout={'validation_source': 'supplied', 'huge_private_field': 'x' * 1_000_000},
+        ))
+        db.add(Run(id='active', metric='accuracy', task_name='test', status='running'))
+        db.add_all([
+            Ticket(id='infer-001', run_id='large', agent_id='inference', status='succeeded',
+                   lane='optimization', input_format='typed', iteration=1),
+            Ticket(id='private-eval', run_id='active', agent_id='evaluation', status='running',
+                   lane='held_out_test', input_format='typed', iteration=1),
+        ])
+        await db.commit()
+        db.expunge_all()
+        app = FastAPI()
+        app.include_router(runs.router)
+        app.include_router(tickets.router)
+        app.dependency_overrides[get_db] = lambda: db
+        async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as http:
+            yield http
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('sort', ['started', 'cost', 'improvement'])
+async def test_compact_list_retains_scores_order_and_pagination_without_journals(client, sort):
+    full = await client.get('/runs', params={'sort': sort})
+    compact = await client.get('/runs', params={'sort': sort, 'compact': 'true'})
+    assert full.status_code == compact.status_code == 200
+    assert compact.headers['X-Total-Count'] == full.headers['X-Total-Count']
+    assert len(compact.content) < 20_000
+    assert len(full.content) > 2_000_000
+    for actual, original in zip(compact.json(), full.json()):
+        assert actual['lifecycle'] == {key: value for key, value in original['lifecycle'].items()
+                                       if key in runs._DASHBOARD_LIFECYCLE_KEYS}
+        actual.pop('lifecycle'); original.pop('lifecycle')
+        assert actual == original
+
+
+@pytest.mark.asyncio
+async def test_detail_never_hashes_input_files_and_preserves_remeasurement_label(client, monkeypatch):
+    from zevo.engine.run import input_snapshots
+    from zevo.engine.cost import budget
+    def slow_check(*args):
+        raise AssertionError('file hashing must not block run detail')
+    monkeypatch.setattr(input_snapshots, 'detect_input_changes', slow_check)
+    original = budget.snapshot_for_run
+    calls = []
+    async def snapshot(*args):
+        calls.append(args[1])
+        return await original(*args)
+    monkeypatch.setattr(budget, 'snapshot_for_run', snapshot)
+    response = await client.get('/runs/large?compact=true')
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert len(response.content) < 20_000
+    assert data['tickets'][0]['remeasurement'] is True
+    assert data['input_changes'] == []
+    assert calls == ['large']
+    # Neither shrinking the response nor reading diagnostics grants private access.
+    response = await client.get('/runs/active?compact=true')
+    assert response.json()['tickets'] == []
+
+
+@pytest.mark.asyncio
+async def test_report_view_obeys_visibility_and_avoids_loading_execution_history(client, monkeypatch):
+    from zevo.engine.run import remeasurement
+    monkeypatch.setattr(remeasurement, 'generation_report_for_ticket',
+                        lambda run, ticket: {'benchmarks': {'math': {'examples': [{'beginning': 'sample'}]}}})
+    response = await client.get('/tickets/infer-001?view=generation_report')
+    assert response.status_code == 200, response.text
+    assert response.json()['generation_report']['benchmarks']['math']['examples']
+    assert response.json()['execution_events'] == []
+    response = await client.get('/tickets/private-eval?view=generation_report')
+    assert response.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_transcript_cursor_pages_preserve_all_events_and_hide_private_lane():
+    from starlette.requests import Request
+    from fastapi import HTTPException
+    from zevo.db.models import HeartbeatRun, TranscriptEvent
+    from zevo.api.routers.ui.heartbeat_events import list_events
+    engine = create_async_engine('sqlite+aiosqlite:///:memory:')
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    async with async_sessionmaker(engine, expire_on_commit=False)() as db:
+        db.add(Run(id='r', status='running', metric='accuracy'))
+        db.add(Ticket(id='t', run_id='r', agent_id='train', lane='optimization'))
+        db.add(Ticket(id='private', run_id='r', agent_id='evaluation', lane='held_out_test'))
+        db.add(HeartbeatRun(id='h', ticket_id='t', agent_id='train', driver='claude_cli', model='m'))
+        db.add(HeartbeatRun(id='secret', ticket_id='private', agent_id='evaluation', driver='claude_cli', model='m'))
+        db.add_all([TranscriptEvent(heartbeat_id='h', seq=i, type='text', payload={'text': str(i)})
+                    for i in range(1, 1202)])
+        await db.commit()
+        request = Request({'type': 'http', 'headers': []})
+        seq = 0; seen = []
+        while True:
+            page = await list_events('h', request, since_seq=seq, limit=500, db=db)
+            assert len(page) <= 500
+            seen.extend(event.seq for event in page)
+            if not page:
+                break
+            seq = page[-1].seq
+        assert seen == list(range(1, 1202))
+        with pytest.raises(HTTPException) as error:
+            await list_events('secret', request, since_seq=0, limit=500, db=db)
+        assert error.value.status_code == 404
+    await engine.dispose()
+
+
+def test_text_preview_reads_only_displayed_characters():
+    from io import StringIO
+    from zevo.api.routers.shared.runs import _read_text_preview
+    class BoundedStream(StringIO):
+        def read(self, size=-1):
+            assert size == 8000, 'preview must never read the entire file'
+            return super().read(size)
+    class LargeFile:
+        def open(self, **kwargs):
+            return BoundedStream('x' * 9000)
+    assert _read_text_preview(LargeFile()) == 'x' * 8000

@@ -1481,6 +1481,8 @@ async def get_ticket(
     ticket_id: str,
     request: Request,
     db: AsyncSession = Depends(get_db),
+    include_generation_report: bool = True,
+    view: Literal["full", "generation_report"] = "full",
 ) -> TicketDetail:
     t = (await db.execute(select(Ticket).where(Ticket.id == ticket_id))).scalar_one_or_none()
     if t is None:
@@ -1493,6 +1495,17 @@ async def get_ticket(
         )).scalar_one_or_none()
         if run_status not in TERMINAL_RUN_STATUSES:
             raise HTTPException(404, f"ticket {ticket_id} not found")
+    if view == "generation_report":
+        # Same authorization as the full ticket, without loading its logs,
+        # execution metrics, messages, or heartbeat configuration history.
+        from zevo.engine.run.remeasurement import generation_report_for_ticket
+        owner = await db.get(Run, t.run_id) if t.run_id else None
+        return TicketDetail(
+            **_to_dto(t).model_dump(),
+            generation_report=generation_report_for_ticket(owner, t) if owner else {},
+            messages=[], notices=[], results=[], work_products=[],
+            execution_events=[], resolved_configs={},
+        )
     messages = (
         await db.execute(
             select(TicketMessage).where(TicketMessage.ticket_id == ticket_id).order_by(TicketMessage.created_at)
@@ -1530,8 +1543,8 @@ async def get_ticket(
     mid_training = validation_summary(t, (owning_run.lifecycle or {}) if owning_run else {}, events)
     from zevo.engine.run.remeasurement import progress_attempts, is_replay
     attempts = progress_attempts(owning_run, t.id) if owning_run else []
-    report = next((v for v in (owning_run.lifecycle or {}).get("generation_reports", [])
-                   if v["ticket_id"] == t.id), {}) if owning_run else {}
+    from zevo.engine.run.remeasurement import generation_report_for_ticket
+    report = generation_report_for_ticket(owning_run, t) if owning_run and include_generation_report else {}
     base = _to_dto(t)
     return TicketDetail(
         remeasurement=is_replay(owning_run, t) if owning_run else False,
