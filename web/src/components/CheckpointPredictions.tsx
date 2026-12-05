@@ -22,6 +22,6 @@ export function CheckpointPredictions({ runId, tickets, initialStep }: {
         </option>)}
       </select>
     </div>
-    <MidTrainingPredictions key={selected.id} runId={runId} ticketId={selected.id} />
+    <MidTrainingPredictions key={selected.id} runId={runId} ticketId={selected.id} status={selected.status} />
   </div>;
 }

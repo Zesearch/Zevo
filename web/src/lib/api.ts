@@ -670,6 +670,7 @@ export type RunDetail = RunSummary & {
   /** Current candidate's named Validation/Test suite progress. */
   benchmark_progress?: BenchmarkProgress;
   tickets: Array<{
+    remeasurement?: boolean;
     id: string;
     agent_id: string;
     input_format: TicketInputFormat;

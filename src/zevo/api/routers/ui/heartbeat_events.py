@@ -29,7 +29,7 @@ import json
 import logging
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -107,6 +107,7 @@ async def list_events(
     heartbeat_id: str,
     request: Request,
     since_seq: int = 0,
+    limit: int | None = Query(None, ge=1, le=1000),
     db: AsyncSession = Depends(get_db),
 ) -> list[EventDTO]:
     hb_id = await _resolve_heartbeat_id(db, heartbeat_id)
@@ -114,11 +115,14 @@ async def list_events(
         db, hb_id, trusted_ui=is_trusted_ui_request(request),
     ):
         raise HTTPException(404, f"heartbeat {heartbeat_id} not found")
-    rows = (await db.execute(
+    statement = (
         select(TranscriptEvent)
         .where(TranscriptEvent.heartbeat_id == hb_id, TranscriptEvent.seq > since_seq)
         .order_by(TranscriptEvent.seq)
-    )).scalars().all()
+    )
+    if isinstance(limit, int):
+        statement = statement.limit(limit)
+    rows = (await db.execute(statement)).scalars().all()
     return [_to_dto(r) for r in rows]
 
 
@@ -168,22 +172,29 @@ async def heartbeat_ws(websocket: WebSocket, heartbeat_id: str) -> None:
             # emit a SECOND finished with a bumped seq and the client would
             # render two "exit N" rows.
             finished = False
-            async with Session() as s:
-                rows = (await s.execute(
-                    select(TranscriptEvent)
-                    .where(TranscriptEvent.heartbeat_id == hb_id)
-                    .order_by(TranscriptEvent.seq)
-                )).scalars().all()
-            for r in rows:
-                await websocket.send_text(json.dumps({
-                    "seq": r.seq,
-                    "ts": r.ts.isoformat() if r.ts else "",
-                    "type": r.type,
-                    "payload": r.payload or {},
-                }))
-                last_sent_seq = max(last_sent_seq, r.seq)
-                if r.type == "finished":
-                    finished = True
+            # Bound each database read while preserving the full ordered feed.
+            # A long activation should start streaming before all history is
+            # fetched/deserialized, and should not hold it all in worker RAM.
+            while True:
+                async with Session() as s:
+                    rows = (await s.execute(
+                        select(TranscriptEvent)
+                        .where(TranscriptEvent.heartbeat_id == hb_id,
+                               TranscriptEvent.seq > last_sent_seq)
+                        .order_by(TranscriptEvent.seq).limit(500)
+                    )).scalars().all()
+                for r in rows:
+                    await websocket.send_text(json.dumps({
+                        "seq": r.seq,
+                        "ts": r.ts.isoformat() if r.ts else "",
+                        "type": r.type,
+                        "payload": r.payload or {},
+                    }))
+                    last_sent_seq = max(last_sent_seq, r.seq)
+                    if r.type == "finished":
+                        finished = True
+                if len(rows) < 500:
+                    break
 
             # Live tail: prefer the in-process bus (zero latency,
             # cross-process is impossible anyway). Also poll the DB

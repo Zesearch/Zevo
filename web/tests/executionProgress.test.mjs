@@ -262,3 +262,27 @@ test('queued evaluation retry does not inherit a previous execution progress bar
   assert.equal(benchmarkCounts(selected, undefined, 'evaluation'), null);
   assert.deepEqual(benchmarkCounts(activationExecution([previous], activations[0], activations), undefined, 'evaluation'), {completed: 1, total: 1});
 });
+
+test('single evaluation collect receipt completes a released workload without leaking across retries', () => {
+  const submit = hb('submit', '09', 'submit');
+  const collect = hb('collect', '12', 'collect');
+  const retry = hb('retry', '14', 'submit');
+  const activations = [submit, collect, retry];
+  const job = {...workload('eval-1', '10', 'COMPLETED'), released_at: '2026-10-26T11:00:00Z'};
+  const scoring = {...event('10', 'submit', 'eval-1', ''), phase: 'scoring', extras: {execution_id: 'eval-1'}};
+  const receipt = {...event('12', 'collect', '', ''), phase: 'completed', extras: {
+    phase: 'completed', benchmark_total: 1,
+    completed_benchmarks: [{id: 'validation:0', name: 'Code-R1-val-634'}],
+  }};
+  const events = [scoring, receipt];
+  assert.deepEqual(benchmarkCounts(activationExecution(events, collect, activations, job), undefined, 'evaluation'),
+    {completed: 1, total: 1});
+  assert.deepEqual(benchmarkCounts(activationExecution(events, submit, activations, job), undefined, 'evaluation'),
+    {completed: 0, total: 1});
+  assert.deepEqual(activationExecution(events, retry, activations, workload('eval-2', '14')), []);
+  const foreign = {...receipt, heartbeat_id: 'other-collect'};
+  assert.deepEqual(activationExecution([scoring, foreign], collect, activations, job), [scoring]);
+  const identified = {...receipt, extras: {...receipt.extras, execution_id: 'eval-1'}};
+  assert.deepEqual(benchmarkCounts(activationExecution([scoring, identified], collect, activations, job), undefined, 'evaluation'),
+    {completed: 1, total: 1});
+});

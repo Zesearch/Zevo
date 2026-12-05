@@ -61,10 +61,10 @@ const KIND_STYLE: Record<KindGroup, { icon: LucideIcon; color: string }> = {
  * Tab content: list every WorkProduct on the run with size + preview.
  * Click → side drawer with first ~8KB of text artifacts.
  */
-export function ArtifactsPanel({ runId, tickets = [] }: { runId: string; tickets?: MinimalTicket[] }) {
+export function ArtifactsPanel({ runId, tickets = [], isTerminal = false }: { runId: string; tickets?: MinimalTicket[]; isTerminal?: boolean }) {
   const { data: artifacts = [], error } = useSWR<Artifact[]>(
     runId ? `/api/runs/${encodeURIComponent(runId)}/artifacts` : null,
-    { refreshInterval: 5000 },
+    { refreshInterval: isTerminal ? 0 : 10000 },
   );
   const [openId, setOpenId] = useState<string | null>(null);
   const [previewPage, setPreviewPage] = useState(1);

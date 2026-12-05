@@ -1,10 +1,11 @@
+import { ticketRefreshInterval } from "../lib/polling";
 import useSWR from "swr";
 import type { TicketDetail, RunDetail } from "../lib/api";
 import { pendingCheckpointStep } from "../lib/midTrainingStatus";
 import { MidTrainingValidationPanel } from "./MidTrainingValidationPanel";
 
 export function MidTrainingPhaseDetail({ ticketId, run }: { ticketId: string; run: RunDetail }) {
-  const { data: ticket } = useSWR<TicketDetail>(`/api/tickets/${ticketId}`, { refreshInterval: 3000 });
+  const { data: ticket } = useSWR<TicketDetail>(`/api/tickets/${ticketId}`, { refreshInterval: ticketRefreshInterval });
   if (!ticket) return <div className="p-4 text-xs text-dim">Loading validation…</div>;
   const baseline = run.history.find((row) => row.source === "baseline"
     && row.base_model === ticket.payload.base_model);

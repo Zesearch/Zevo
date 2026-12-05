@@ -1,8 +1,9 @@
+import { runRefreshInterval, ticketRefreshInterval } from "../lib/polling";
 import { ticketCardLabel } from "../lib/ticketCardLabel";
 import { operationCaption, stageAttemptLabel, withRepairLabel } from "../lib/stageLabels";
 import { withOrchestratorRepairLabel } from "../lib/orchestratorLabel";
 import { ExecutionPhase } from "../components/ExecutionPhase";
-import { GenerationReport } from "../components/GenerationReport";
+import { LazyGenerationReport } from "../components/LazyGenerationReport";
 import { latestBenchmarkEvent, activationExecution, activationWorkload, workloadCanProgress, shortBenchmarkName, executionPhase as workloadPhase } from "../lib/executionProgress";
 import { measurementProgress } from "../lib/measurementProgress";
 import { MidTrainingPhaseDetail } from "../components/MidTrainingPhaseDetail";
@@ -92,22 +93,10 @@ function stationsFrom(
  *  which is right for a stage still running and wrong for a finished activation
  *  that simply never emitted any — those are different facts and the panel
  *  should not report the second as the first. */
-function TicketCard({ ticketId }: { ticketId: string }) {
-  // Stop polling once the ticket reaches a terminal status. Before this
-  // tweak we re-fetched every TicketCard on the page every 2s — on a
-  // run with 30+ tickets that meant ~15 req/s indefinitely. Now we poll
-  // at 10s while live and 0 (one-shot) once the row stops changing.
-  const { data: t } = useSWR<TicketDetail>(`/api/tickets/${ticketId}`, {
-    refreshInterval: (latest) =>
-      latest && ["succeeded", "failed", "cancelled", "skipped", "degraded"].includes(latest.status)
-        ? 0
-        : 10000,
-  });
+function TicketCard({ ticket: t }: { ticket: RunDetail["tickets"][number] }) {
   const nav = useNavigate();
-  if (!t) return null;
-
   const { series, serial } = ticketCardLabel(t);
-  const remeasured = !!(t.remeasurement || t.measurement_attempts?.length || t.measurement_attempt?.revision);
+  const remeasured = !!t.remeasurement;
 
   const tone = statusToneFor(t.status);
   const [date, time] = fmtDate(t.updated_at).split(", ");
@@ -278,13 +267,14 @@ function groupByIteration(tickets: TLTicket[]): StageGroup[] {
 
 /** One collapsible block of TicketCards under a coloured header. */
 function CollapsibleTicketBlock({
-  blockKey, label, tone, noun, ticketIds, expanded, onToggle,
+  blockKey, label, tone, noun, ticketIds, tickets, expanded, onToggle,
 }: {
   blockKey: string;
   label: string;
   tone: "orchestrator" | "baseline" | "iteration";
   noun: string;
   ticketIds: string[];
+  tickets: RunDetail["tickets"];
   expanded: Set<string>;
   onToggle: (k: string) => void;
 }) {
@@ -311,8 +301,8 @@ function CollapsibleTicketBlock({
         <div className="relative">
           <div className="absolute inset-x-0 top-0 h-px bg-hair" />
           <div className="grid grid-cols-[repeat(auto-fill,minmax(9.5rem,1fr))] gap-x-4 gap-y-6">
-            {ticketIds.map((id) => (
-              <TicketCard key={id} ticketId={id} />
+            {ticketIds.map((id) => tickets.find((ticket) => ticket.id === id)!).filter(Boolean).map((ticket) => (
+              <TicketCard key={ticket.id} ticket={ticket} />
             ))}
           </div>
         </div>
@@ -368,6 +358,7 @@ function PerTicketGroups({ run }: { run: RunDetail }) {
           tone="orchestrator"
           noun="ticket"
           ticketIds={orchestrateIds}
+          tickets={run.tickets}
           expanded={expanded}
           onToggle={toggle}
         />
@@ -380,6 +371,7 @@ function PerTicketGroups({ run }: { run: RunDetail }) {
           tone={g.kind}
           noun="ticket"
           ticketIds={g.ticketIds}
+          tickets={run.tickets}
           expanded={expanded}
           onToggle={toggle}
         />
@@ -829,11 +821,11 @@ function StageDetail({ ticketId, heartbeatId, midTrainingTicketId, checkpointTic
   applying?: boolean;
 }) {
   const { data: midTrainingTicket } = useSWR<TicketDetail>(
-    midTrainingTicketId ? `/api/tickets/${midTrainingTicketId}` : null, { refreshInterval: 3000 });
+    midTrainingTicketId ? `/api/tickets/${midTrainingTicketId}` : null, { refreshInterval: ticketRefreshInterval });
   const { data: t } = useSWR<TicketDetail>(
-    ticketId ? `/api/tickets/${ticketId}` : null, {
+    ticketId ? `/api/tickets/${encodeURIComponent(ticketId)}?include_generation_report=false` : null, {
     refreshInterval: (latest) =>
-      latest && ["succeeded", "failed", "cancelled", "skipped", "degraded"].includes(latest.status) ? 0 : 3000,
+      ticketRefreshInterval(latest),
   });
   // EVERY wake of this stage, not just the latest. A ticket gets one heartbeat
   // per wake, and the orchestrator is re-woken after each child ticket
@@ -841,7 +833,7 @@ function StageDetail({ ticketId, heartbeatId, midTrainingTicketId, checkpointTic
   // header summed them all, and the stages never added up to the total.
   const { data: heartbeats = [] } = useSWR<HeartbeatDTO[]>(
     ticketId ? `/api/heartbeats?ticket_id=${encodeURIComponent(ticketId)}&include_repairs=true&limit=500` : null,
-    { refreshInterval: 3000 },
+    { refreshInterval: ticketRefreshInterval(t) },
   );
   // A cluster allocation is recorded immediately after `sbatch`, before Slurm
   // grants a node. Poll the active rows so the selected stage can show its live
@@ -849,7 +841,7 @@ function StageDetail({ ticketId, heartbeatId, midTrainingTicketId, checkpointTic
   // while queued).
   const { data: infraInstances = [] } = useSWR<InfraInstanceDTO[]>(
     t?.run_id ? `/api/infra/instances?active_only=false&run_id=${encodeURIComponent(t.run_id)}` : null,
-    { refreshInterval: 3000 },
+    { refreshInterval: ticketRefreshInterval(t) },
   );
   // Order history chronologically, but select activations by stable ID. The
   // timeline omits instruction wakes while this detail fetch includes them.
@@ -1056,7 +1048,7 @@ function StageDetail({ ticketId, heartbeatId, midTrainingTicketId, checkpointTic
           )}
           {reviewingRepair && <p className="mb-3 text-sm text-slate-300">{picked?.action_summary || "Reviewing this stage's recovery."}</p>}
           {!reviewingRepair && <>
-          <GenerationReport report={t.generation_report} />
+          {["inference", "evaluation"].includes(t.agent_id) && <LazyGenerationReport ticketId={t.id} status={t.status} />}
           <ExecutionPhase events={t.agent_id === "inference" ? inferenceEvents : phaseEvents} agent={t.agent_id} active={phaseActive} workload={selectedWorkload} />
           <BenchmarkStageProgress ticket={t} events={inferenceEvents} useCurrentAttempt={useCurrentAttempt} active={phaseActive} />
           {t.agent_id === "evaluation" && (
@@ -1237,24 +1229,29 @@ function CancelRunButton({ run, onCancelled }: { run: RunDetail; onCancelled: ()
 export function RunDetailPage() {
   const { runId = "" } = useParams();
   const [warningsRunId, setWarningsRunId] = useState<string | null>(null);
-  const { data: run, error, mutate } = useSWR<RunDetail>(`/api/runs/${runId}`, {
-    refreshInterval: 3000,
+  const { data: runData, error, mutate } = useSWR<RunDetail>(`/api/runs/${runId}?compact=true`, {
+    refreshInterval: runRefreshInterval,
   });
+  const { data: inputChanges } = useSWR<{ changes: RunDetail["input_changes"] }>(
+    runData ? `/api/runs/${encodeURIComponent(runId)}/input-changes?summary_only=true&compact=true` : null,
+    { revalidateOnFocus: false },
+  );
+  const run = useMemo(() => runData ? { ...runData, input_changes: inputChanges?.changes ?? [] } : undefined, [runData, inputChanges]);
   // Wakes per ticket, for the counts on the ring. A ticket is not a unit of
   // work here — the supervisor owns ONE ticket and wakes once per child — so
   // the number that means "how often has this agent run" has to come from the
   // heartbeats. `limit` is generous: a long run's supervisor alone passes 25.
   const { data: heartbeats = [] } = useSWR<HeartbeatDTO[]>(
     runId ? `/api/heartbeats?run_id=${encodeURIComponent(runId)}&limit=500` : null,
-    { refreshInterval: 5000 },
+    { refreshInterval: runRefreshInterval(run) },
   );
   const { data: instructions = [] } = useSWR<RunInstructionDTO[]>(
     runId ? `/api/runs/${encodeURIComponent(runId)}/instructions` : null,
-    { refreshInterval: 3000 },
+    { refreshInterval: runRefreshInterval(run) },
   );
   const { data: resources = [] } = useSWR<InfraInstanceDTO[]>(
     runId ? `/api/infra/instances?active_only=false&run_id=${encodeURIComponent(runId)}` : null,
-    { refreshInterval: 3000 },
+    { refreshInterval: runRefreshInterval(run) },
   );
   const activeInstructions = useMemo(
     () => instructions.filter((instruction) =>
@@ -1609,7 +1606,7 @@ export function RunDetailPage() {
         ) : tab === "tickets" ? (
           <PerTicketGroups run={run} />
         ) : tab === "artifacts" ? (
-          <ArtifactsPanel runId={runId!} tickets={run.tickets} />
+          <ArtifactsPanel runId={runId!} tickets={run.tickets} isTerminal={run.is_terminal} />
         ) : (
           <IterationDetailsPanel run={run} />
         )}
@@ -1650,7 +1647,7 @@ function HeaderTelemetry({ run, runId }: { run: RunDetail; runId: string }) {
   // off the run row) stays right, and the two readings disagree.
   const { data: hbs = [] } = useSWR<HeartbeatDTO[]>(
     `/api/heartbeats?run_id=${encodeURIComponent(runId)}&limit=500`,
-    { refreshInterval: 5000 }
+    { refreshInterval: runRefreshInterval(run) }
   );
   const summary = useMemo(() => {
     let cost = 0, inp = 0, out = 0, n = 0;
@@ -1735,7 +1732,7 @@ function agentLabel(id: string): string {
 function CostStrip({ run, runId }: { run: RunDetail; runId: string }) {
   const { data } = useSWR<CostBreakdown>(
     runId ? `/api/runs/${encodeURIComponent(runId)}/cost-breakdown` : null,
-    { refreshInterval: 5000 },
+    { refreshInterval: runRefreshInterval(run) },
   );
   const gpu = data?.gpu_cost_usd ?? run.gpu_cost_usd ?? 0;
   // GPU leads: it is the one line that is not an agent, and the only one

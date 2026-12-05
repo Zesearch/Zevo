@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { ConsoleBar } from "./components/zevo/ConsoleBar";
 import { InstrumentRail } from "./components/zevo/InstrumentRail";
@@ -7,19 +7,19 @@ import { ToastHost } from "./components/zevo/ToastHost";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { NewRunModal, type RunLaunchMode } from "./components/NewRunModal";
 import { onCommand, type RunLaunchPreset } from "./lib/commands";
-import { DashboardPage } from "./pages/DashboardPage";
-import { RunsPage } from "./pages/RunsPage";
-import { RunDetailPage } from "./pages/RunDetailPage";
-import { AgentsPage } from "./pages/AgentsPage";
-import { AgentDetailPage } from "./pages/AgentDetailPage";
-import { TicketDetailPage } from "./pages/TicketDetailPage";
-import { ModelsPage } from "./pages/ModelsPage";
-import { FilesPage } from "./pages/FilesPage";
-import { HardwarePage } from "./pages/HardwarePage";
-import { SettingsPage } from "./pages/SettingsPage";
-import { LeaderboardPage } from "./pages/LeaderboardPage";
-import { TasksPage } from "./pages/TasksPage";
-import { LevelsPage } from "./pages/LevelsPage";
+const DashboardPage = lazy(() => import("./pages/DashboardPage").then((module) => ({ default: module.DashboardPage })));
+const RunsPage = lazy(() => import("./pages/RunsPage").then((module) => ({ default: module.RunsPage })));
+const RunDetailPage = lazy(() => import("./pages/RunDetailPage").then((module) => ({ default: module.RunDetailPage })));
+const AgentsPage = lazy(() => import("./pages/AgentsPage").then((module) => ({ default: module.AgentsPage })));
+const AgentDetailPage = lazy(() => import("./pages/AgentDetailPage").then((module) => ({ default: module.AgentDetailPage })));
+const TicketDetailPage = lazy(() => import("./pages/TicketDetailPage").then((module) => ({ default: module.TicketDetailPage })));
+const ModelsPage = lazy(() => import("./pages/ModelsPage").then((module) => ({ default: module.ModelsPage })));
+const FilesPage = lazy(() => import("./pages/FilesPage").then((module) => ({ default: module.FilesPage })));
+const HardwarePage = lazy(() => import("./pages/HardwarePage").then((module) => ({ default: module.HardwarePage })));
+const SettingsPage = lazy(() => import("./pages/SettingsPage").then((module) => ({ default: module.SettingsPage })));
+const LeaderboardPage = lazy(() => import("./pages/LeaderboardPage").then((module) => ({ default: module.LeaderboardPage })));
+const TasksPage = lazy(() => import("./pages/TasksPage").then((module) => ({ default: module.TasksPage })));
+const LevelsPage = lazy(() => import("./pages/LevelsPage").then((module) => ({ default: module.LevelsPage })));
 
 // Stamped once at module load. A footer that re-derives the year on every
 // render is a clock nobody asked for.
@@ -64,6 +64,7 @@ export default function App() {
         <main ref={mainRef} className="flex min-w-0 flex-1 flex-col overflow-auto">
           <div className="flex flex-1 flex-col">
           <ErrorBoundary resetKey={location.pathname}>
+            <Suspense fallback={<div role="status" className="px-[max(1.5rem,1.5vw)] py-8 text-sm text-dim">Loading page…</div>}>
             <Routes>
               <Route path="/" element={<DashboardPage />} />
               <Route path="/runs" element={<RunsPage />} />
@@ -89,6 +90,7 @@ export default function App() {
                   second name for the page that nobody prunes. */}
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
+            </Suspense>
           </ErrorBoundary>
           </div>
           {/* Inside the scroller, so it sits under the page's own content

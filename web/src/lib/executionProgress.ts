@@ -71,16 +71,21 @@ export function activationExecution(events: ExecutionEventDTO[], heartbeat?: Hea
   if (!heartbeat) return [];
   const next = [...activations].sort((a, b) => a.started_at.localeCompare(b.started_at))
     .find((item) => item.started_at > heartbeat.started_at);
+  const collecting = (heartbeat.execution_phase || heartbeat.activation_phase) === "collect";
   if (workload) {
     // A continuation may have no events yet. Never substitute the old job's
     // events, even when the same Slurm allocation/job ID is reused.
     return events.filter(event => event.extras?.execution_id === workload.id
       || (!event.extras?.execution_id && Date.parse(event.ts) >= Date.parse(workload.created_at)
         && (!next || Date.parse(event.ts) < Date.parse(next.started_at))
-        && (!workload.released_at || Date.parse(event.ts) <= Date.parse(workload.released_at))))
+        && (!workload.released_at || Date.parse(event.ts) <= Date.parse(workload.released_at)
+          // Older evaluation collectors emitted validated receipts after release
+          // without an execution ID. Accept only this collect activation's receipt.
+          || (collecting && event.heartbeat_id === heartbeat.id
+            && event.phase === "completed"
+            && Array.isArray(event.extras?.completed_benchmarks)))))
       .sort(compareEvents);
   }
-  const collecting = (heartbeat.execution_phase || heartbeat.activation_phase) === "collect";
   // Older servers incorrectly emitted a new suite_start while collecting.
   const available = events.filter((event) => (!next || event.ts < next.started_at)
     && !(collecting && event.phase === "suite_start"

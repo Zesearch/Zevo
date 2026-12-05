@@ -65,8 +65,11 @@ export function LiveTranscript({
     if (!heartbeatId) return;
     let stopped = false;
     liveRef.current = null;
+    let loading = false;
     const interval = setInterval(() => void once(), 5000);
     async function once() {
+      if (loading) return;
+      loading = true;
       try {
         const j = await api<HeartbeatDTO>(`/heartbeats/${encodeURIComponent(heartbeatId)}`);
         if (stopped) return;
@@ -75,6 +78,8 @@ export function LiveTranscript({
         if (!j.is_live) clearInterval(interval);
       } catch (e) {
         if (!stopped) setError(String(e));
+      } finally {
+        loading = false;
       }
     }
     void once();
@@ -89,30 +94,48 @@ export function LiveTranscript({
     if (!heartbeatId) return;
     let cancelled = false;
     let ws: WebSocket | null = null;
-    let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
     let lastSeq = 0;
 
     const startPollingFallback = () => {
       if (pollTimer) return;
-      pollTimer = setInterval(async () => {
+      // One request at a time, including when a slow response exceeds the
+      // refresh interval. Drain historical pages before waiting for live data.
+      const poll = async () => {
+        if (cancelled) return;
+        let delay = 1500;
         try {
           const rows = await api<EventEnvelope[]>(
-            `/heartbeats/${encodeURIComponent(heartbeatId)}/events?since_seq=${lastSeq}`,
+            `/heartbeats/${encodeURIComponent(heartbeatId)}/events?since_seq=${lastSeq}&limit=500`,
           );
           if (cancelled) return;
-          if (rows.length) {
-            setEvents((prev) => [...prev, ...rows]);
-            lastSeq = rows[rows.length - 1].seq;
-          } else if (liveRef.current === false && pollTimer) {
-            // Finished heartbeat, nothing new arriving: the transcript is
-            // complete, so stop hitting the API every 1.5s forever.
-            clearInterval(pollTimer);
+          const fresh = rows.filter((row) => row.seq > lastSeq);
+          if (fresh.length) {
+            setEvents((prev) => [...prev, ...fresh]);
+            lastSeq = fresh[fresh.length - 1].seq;
+          }
+          if (rows.length === 500) delay = 0;
+          else if (liveRef.current === false) {
             pollTimer = null;
+            return;
           }
         } catch {
-          /* keep trying */
+          /* retry without overlapping the previous request */
         }
-      }, 1500);
+        if (!cancelled) pollTimer = setTimeout(poll, delay);
+      };
+      pollTimer = setTimeout(poll, 0);
+    };
+
+    // Coalesce streamed backlog frames rather than rerendering the entire
+    // transcript and its parent timeline once per historical event.
+    let pending: EventEnvelope[] = [];
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    const flush = () => {
+      flushTimer = null;
+      const batch = pending;
+      pending = [];
+      if (!cancelled && batch.length) setEvents((prev) => [...prev, ...batch]);
     };
 
     try {
@@ -121,19 +144,23 @@ export function LiveTranscript({
         if (cancelled) return;
         try {
           const ev: EventEnvelope = JSON.parse(msg.data);
-          setEvents((prev) => [...prev, ev]);
-          lastSeq = Math.max(lastSeq, ev.seq);
+          if (!Number.isFinite(ev.seq) || ev.seq <= lastSeq) return;
+          pending.push(ev);
+          lastSeq = ev.seq;
+          if (!flushTimer) flushTimer = setTimeout(flush, 50);
         } catch {
           /* ignore */
         }
       };
       ws.onerror = () => {
         if (cancelled) return;
+        flush();
         startPollingFallback();
       };
       ws.onclose = () => {
         if (cancelled) return;
         // If heartbeat is still live (no finished event), fall back to polling.
+        flush();
         startPollingFallback();
       };
     } catch (e) {
@@ -144,7 +171,8 @@ export function LiveTranscript({
     return () => {
       cancelled = true;
       if (ws) try { ws.close(); } catch { /* */ }
-      if (pollTimer) clearInterval(pollTimer);
+      if (pollTimer) clearTimeout(pollTimer);
+      if (flushTimer) clearTimeout(flushTimer);
     };
   }, [heartbeatId]);
 

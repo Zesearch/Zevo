@@ -1,3 +1,4 @@
+import { ticketRefreshInterval } from "../lib/polling";
 import { useState } from "react";
 import useSWR from "swr";
 import { currentPredictionArtifacts } from "../lib/predictionArtifacts";
@@ -6,9 +7,9 @@ import type { Artifact, ArtifactDetail } from "./IterationDetailsPanel";
 import { Kicker } from "./zevo/primitives";
 
 /** Mounted per checkpoint ticket so selection and pagination cannot leak across checks. */
-export function MidTrainingPredictions({ runId, ticketId }: { runId: string; ticketId: string }) {
+export function MidTrainingPredictions({ runId, ticketId, status }: { runId: string; ticketId: string; status: string }) {
   const { data: artifacts = [], error } = useSWR<Artifact[]>(
-    `/api/runs/${encodeURIComponent(runId)}/artifacts`, { refreshInterval: 5000 },
+    `/api/runs/${encodeURIComponent(runId)}/artifacts`, { refreshInterval: ticketRefreshInterval({ status }) },
   );
   const predictions = currentPredictionArtifacts(artifacts.filter((item) => item.ticket_id === ticketId));
   const [selectedId, setSelectedId] = useState<string>();

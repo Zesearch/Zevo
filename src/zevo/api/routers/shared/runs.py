@@ -12,6 +12,7 @@ import json
 import logging
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import asyncio
 import os
@@ -28,6 +29,7 @@ from fastapi import (
     Request,
     Response,
 )
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import asc, case, delete as sa_delete, desc, func, or_, select, update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -269,8 +271,8 @@ class RunDetail(RunSummary):
     # trained. Same definition the harness leaderboard ranks by, so the strip
     # and the board cannot name a run's harness differently.
     harness_model: str = ""
-    # Differences between the live reusable Task/Files and the immutable
-    # versions this Run started with. Empty means no tracked source changed.
+    # Loaded separately by the dashboard via /input-changes?summary_only=true.
+    # Kept in the response schema for older clients; not computed on first paint.
     input_changes: list[dict[str, str]] = Field(default_factory=list)
 
 
@@ -686,6 +688,40 @@ def _baseline_and_best(r: Run) -> tuple[float | None, float | None]:
     return baseline_and_best(r.history, r.validation_metric_direction)
 
 
+# Dashboard summaries deliberately exclude execution journals and generation
+# samples. Those remain in the full API and the selected ticket's diagnostics.
+_DASHBOARD_LIFECYCLE_KEYS = (
+    "terminal_outcome", "finalization", "model_save_policy", "rescue_terminal_status",
+)
+
+
+def _dashboard_lifecycle(lifecycle: dict) -> dict:
+    return {key: lifecycle[key] for key in _DASHBOARD_LIFECYCLE_KEYS if key in lifecycle}
+
+
+def _dashboard_run_columns():
+    # Project large JSON fields in SQL, before transfer/deserialization. Keep
+    # history for authoritative champion/baseline calculations and sorting.
+    omitted = {"lifecycle", "holdout", "input_snapshot", "user_request"}
+    return [
+        *(column for column in Run.__table__.c if column.name not in omitted),
+        *(Run.lifecycle[key].label("_lifecycle_" + key) for key in _DASHBOARD_LIFECYCLE_KEYS),
+        Run.holdout["validation_source"].label("_validation_source"),
+        Run.holdout["eval_source"].label("_eval_source"),
+    ]
+
+
+def _dashboard_run(row):
+    values = dict(row)
+    lifecycle = {key: values.pop("_lifecycle_" + key) for key in _DASHBOARD_LIFECYCLE_KEYS}
+    values["lifecycle"] = {key: value for key, value in lifecycle.items() if value is not None}
+    values["holdout"] = {
+        "validation_source": values.pop("_validation_source"),
+        "eval_source": values.pop("_eval_source"),
+    }
+    return SimpleNamespace(**values)
+
+
 def _summary(
     r: Run, *, cost_usd: float = 0.0, duration_s: int | None = None,
     holdout: bool = False, queue_wait_seconds: int = 0,
@@ -940,6 +976,7 @@ async def list_runs(
     group: str = "",
     task: Annotated[list[str] | None, Query()] = None,
     status: Annotated[list[str] | None, Query()] = None,
+    compact: bool = False,
 ) -> list[RunSummary]:
     """Paginated, and searchable/sortable server-side.
 
@@ -990,7 +1027,11 @@ async def list_runs(
         return (getattr(run, group_field),) if group_field else ()
 
     count_q = select(func.count()).select_from(Run)
-    rows_q = select(Run)
+    rows_q = select(*_dashboard_run_columns()) if compact else select(Run)
+
+    async def read_rows(statement):
+        result = await db.execute(statement)
+        return [_dashboard_run(row) for row in result.mappings()] if compact else result.scalars().all()
     for w in where:
         count_q = count_q.where(w)
         rows_q = rows_q.where(w)
@@ -1000,7 +1041,7 @@ async def list_runs(
     if sort == _COST_SORT:
         # Price every match, order, then take the page. Sorting the page alone
         # would order 25 rows out of the whole result and call it sorted.
-        matches = (await db.execute(rows_q.order_by(desc(Run.started_at), asc(Run.id)))).scalars().all()
+        matches = await read_rows(rows_q.order_by(desc(Run.started_at), asc(Run.id)))
         costs = await _costs_for_runs(db, list(matches))
         asc_ = (order or "").lower() == "asc"
         # Sort descending by negating, so the task key can stay ascending in the
@@ -1015,7 +1056,7 @@ async def list_runs(
         # Improvement is derived from the Run's held-out history rather than a
         # database column. As with Cost, sort the full matching set before
         # pagination; sorting only the visible page would make the arrow lie.
-        matches = (await db.execute(rows_q.order_by(desc(Run.started_at), asc(Run.id)))).scalars().all()
+        matches = await read_rows(rows_q.order_by(desc(Run.started_at), asc(Run.id)))
         gains = {
             run.id: improvement_test(
                 run.history,
@@ -1039,9 +1080,7 @@ async def list_runs(
         rows = matches[offset:offset + limit]
         costs = await _costs_for_runs(db, list(rows))
     else:
-        rows = (
-            await db.execute(rows_q.order_by(*order_by).limit(limit).offset(offset))
-        ).scalars().all()
+        rows = await read_rows(rows_q.order_by(*order_by).limit(limit).offset(offset))
         costs = await _costs_for_runs(db, list(rows))
 
     response.headers["X-Total-Count"] = str(total)
@@ -1191,6 +1230,7 @@ async def get_run(
     run_id: str,
     request: Request,
     db: AsyncSession = Depends(get_db),
+    compact: bool = False,
 ) -> RunDetail:
     """Return the Run through the caller's fixed visibility boundary.
 
@@ -1223,11 +1263,13 @@ async def get_run(
     registered = (await db.execute(select(WorkloadExecution).where(
         WorkloadExecution.ticket_id.in_(measurement_ids),
     ))).scalars().all() if measurement_ids else []
-    _cost, _dur = await _cost_and_duration(db, r)
     from zevo.engine.cost.budget import snapshot_for_run
     snap = await snapshot_for_run(db, run_id)
     queue_waits, queue_waiting = await _queue_wait_state_for_runs(db, [r])
     queue_wait_seconds = queue_waits.get(run_id, 0)
+    _cost = round(float(snap.spent_usd), 2)
+    duration = _duration_s(r)
+    _dur = None if duration is None else max(0, duration - queue_wait_seconds)
     base = _summary(
         r, cost_usd=_cost, duration_s=_dur,
         queue_wait_seconds=queue_wait_seconds,
@@ -1248,19 +1290,22 @@ async def get_run(
         list(r.history or []) if reveal_holdout
         else _agent_history(r.history or [])
     )
+    if reveal_holdout:
+        from zevo.api.score_display import single_benchmark_history
+        history = single_benchmark_history(history, r.holdout or {})
     from zevo.api.routers.ui.leaderboard import _harness_by_run
-    from zevo.db import Task
-    from zevo.engine.run.input_snapshots import detect_input_changes
-    from fastapi.concurrency import run_in_threadpool
-
-    live_task = await db.get(Task, r.task_name) if r.task_name else None
-    input_changes = await run_in_threadpool(detect_input_changes, r, live_task)
+    # File fingerprinting may scan/hash large datasets on shared storage. It
+    # belongs to the separate input-changes request, never the first paint.
+    if compact:
+        base_payload["lifecycle"] = _dashboard_lifecycle(base_payload["lifecycle"])
+    from zevo.engine.run.remeasurement import batches, replay_ids
+    remeasured_ids = {ticket_id for batch in batches(r) for ticket_id in replay_ids(batch)}
     return RunDetail(
         **base_payload,
         agent_cost_usd=round(snap.llm_cost_usd, 6),
         gpu_cost_usd=round(snap.gpu_cost_usd, 6),
         harness_model=(await _harness_by_run(db, [run_id])).get(run_id, ""),
-        input_changes=input_changes,
+        input_changes=[],
         history=history,
         benchmark_progress=_benchmark_progress(
             r, tickets, reveal_holdout=reveal_holdout,
@@ -1270,6 +1315,7 @@ async def get_run(
         tickets=[
             {
                 "id": t.id,
+                "remeasurement": t.id in remeasured_ids,
                 "agent_id": t.agent_id,
                 "input_format": t.input_format,
                 "lane": t.lane,
@@ -1301,6 +1347,7 @@ async def get_run(
 async def get_run_input_changes(
     run_id: str, request: Request, db: AsyncSession = Depends(get_db),
     authorized_detail: RunDetail = Depends(get_run),
+    summary_only: bool = False,
 ) -> dict:
     # Reuse the existing Run-detail dependency so hosted distributions retain
     # their ownership/share checks when they synchronize this endpoint.
@@ -1313,11 +1360,13 @@ async def get_run_input_changes(
         raise HTTPException(404, f"run {run_id} not found")
     from fastapi.concurrency import run_in_threadpool
     from zevo.db import Task
-    from zevo.engine.run.input_snapshots import input_change_details
+    from zevo.engine.run.input_snapshots import input_change_details, detect_input_changes
 
     task_key = getattr(run, "task_id", run.task_name)
     task = await db.get(Task, task_key) if task_key else None
-    return {"changes": await run_in_threadpool(input_change_details, run, task)}
+    return {"changes": await run_in_threadpool(
+        detect_input_changes if summary_only else input_change_details, run, task,
+    )}
 
 
 class CreateRunRequest(BaseModel):
@@ -3616,6 +3665,30 @@ def _prediction_with_questions_preview(
     )[:8000]
 
 
+def _read_text_preview(path: Path) -> str:
+    # read_text()[:8000] still loads the entire training file into RAM.
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        return stream.read(8000)
+
+
+def _directory_preview(path: Path, size: int) -> str:
+    entries = sorted(path.rglob("*"))
+    lines = []
+    for entry in entries[:200]:
+        relative = entry.relative_to(path)
+        try:
+            lines.append(f"{entry.stat().st_size:>12,}  {relative}" if entry.is_file()
+                         else f"{'<dir>':>12}  {relative}/")
+        except OSError:
+            lines.append(f"{'?':>12}  {relative}")
+    more = f"\n… and {len(entries) - 200} more" if len(entries) > 200 else ""
+    return (
+        f"directory: {path}\n"
+        f"({sum(1 for entry in entries if entry.is_file())} files, {size:,} bytes total)\n\n"
+        + "\n".join(lines) + more
+    )
+
+
 def _registry_storage_path(raw: str) -> Path | None:
     """Resolve Registry's host-relative path inside the API container."""
     if not raw:
@@ -3637,7 +3710,7 @@ async def _retained_model_for_run(
         .limit(1)
     )).scalar_one_or_none()
     path = _registry_storage_path(model.model_path) if model else None
-    exists, size = _artifact_stat(path)
+    exists, size = await run_in_threadpool(_artifact_stat, path)
     return model, path, exists, size
 
 
@@ -3687,7 +3760,7 @@ async def list_run_artifacts(
     out: list[ArtifactDTO] = []
     for wp, tk in rows:
         p = _P(wp.path) if wp.path else None
-        exists, size = _artifact_stat(p)
+        exists, size = await run_in_threadpool(_artifact_stat, p)
         meta = dict(wp.meta or {})
         availability = _artifact_availability(
             role=wp.role, meta=meta, ticket_iteration=int(tk.iteration or 0),
@@ -3733,7 +3806,7 @@ async def get_artifact_detail(
         if run_status not in TERMINAL_RUN_STATUSES:
             raise HTTPException(404, f"artifact {artifact_id} not found in run {run_id}")
     p = _P(wp.path) if wp.path else None
-    exists, size = _artifact_stat(p)
+    exists, size = await run_in_threadpool(_artifact_stat, p)
     meta = dict(wp.meta or {})
     retained, retained_path, retained_exists, retained_size = (
         await _retained_model_for_run(db, run_id)
@@ -3793,21 +3866,7 @@ async def get_artifact_detail(
         # Directory artifact (e.g. a LoRA `model/` — config + safetensors +
         # tokenizer). Not "missing"; preview a listing of what's inside.
         preview_kind = "text"
-        entries = sorted(f for f in p.rglob("*"))
-        lines = []
-        for f in entries[:200]:
-            rel = f.relative_to(p)
-            try:
-                lines.append(f"{f.stat().st_size:>12,}  {rel}" if f.is_file()
-                             else f"{'<dir>':>12}  {rel}/")
-            except OSError:
-                lines.append(f"{'?':>12}  {rel}")
-        more = f"\n… and {len(entries) - 200} more" if len(entries) > 200 else ""
-        preview = (
-            f"directory: {wp.path}\n"
-            f"({sum(1 for f in entries if f.is_file())} files, {size:,} bytes total)\n\n"
-            + "\n".join(lines) + more
-        )
+        preview = await run_in_threadpool(_directory_preview, p, size)
     elif wp.role == "predictions":
         # A submission-shaped prediction often contains only `id` and the
         # answer column. That is correct for Evaluation but poor for a human
@@ -3881,8 +3940,8 @@ async def get_artifact_detail(
                 ]
         try:
             preview_rows = (
-                _prediction_with_questions_rows(
-                    p, question_path,
+                await run_in_threadpool(
+                    _prediction_with_questions_rows, p, question_path,
                     ground_truth=truth_path,
                     answer_fields=answer_fields,
                     limit=preview_page_size, offset=preview_offset,
@@ -3902,7 +3961,7 @@ async def get_artifact_detail(
         else:
             try:
                 preview_kind = "text"
-                preview = p.read_text(encoding="utf-8", errors="replace")[:8000]
+                preview = await run_in_threadpool(_read_text_preview, p)
             except OSError as e:
                 preview_kind = "missing"
                 preview = f"failed to read: {e}"
@@ -3911,7 +3970,7 @@ async def get_artifact_detail(
         try:
             if suffix in (".jsonl", ".json", ".txt", ".md", ".csv", ".yaml", ".yml", ".py"):
                 preview_kind = "jsonl" if suffix == ".jsonl" else "text"
-                preview = p.read_text(encoding="utf-8", errors="replace")[:8000]
+                preview = await run_in_threadpool(_read_text_preview, p)
             else:
                 preview_kind = "binary"
                 preview = (
@@ -3930,8 +3989,8 @@ async def get_artifact_detail(
         and wp.role in {"training_dataset", "validation_dataset", "scoring_questions"}
     ):
         try:
-            preview_rows = _preview_records(
-                p, limit=preview_page_size, offset=preview_offset,
+            preview_rows = await run_in_threadpool(
+                _preview_records, p, limit=preview_page_size, offset=preview_offset,
             )
             preview_columns = _preview_columns(preview_rows)
         except (OSError, ValueError, json.JSONDecodeError):

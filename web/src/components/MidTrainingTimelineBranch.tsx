@@ -1,3 +1,4 @@
+import { ticketRefreshInterval } from "../lib/polling";
 import useSWR from "swr";
 import { midTrainingActionLabel, checkpointOrchestrationView } from "../lib/midTrainingActivations";
 import type { HeartbeatDTO, TicketDetail, RunDetail } from "../lib/api";
@@ -11,7 +12,7 @@ export function MidTrainingTimelineBranch({ ticketId, supervisorId, activations,
   ticketId: string; supervisorId: string; activations: HeartbeatDTO[]; selectedId: string;
   onSelect: (selection: string) => void; paused: boolean;
 }) {
-  const { data: ticket } = useSWR<TicketDetail>(`/api/tickets/${ticketId}`, { refreshInterval: 3000 });
+  const { data: ticket } = useSWR<TicketDetail>(`/api/tickets/${ticketId}`, { refreshInterval: ticketRefreshInterval });
   if (!inferences.length && !evaluations.length && !midTrainingHasStarted(ticket, activations.length)) return null;
   const latest = activations.at(-1);
   const inference = inferences.find((item) => item.id === selectedId) || inferences.at(-1);

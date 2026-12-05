@@ -18,7 +18,7 @@ export function RunInstructionPanel({
 }) {
   const { data = [], error, mutate } = useSWR<RunInstructionDTO[]>(
     runId ? `/api/runs/${encodeURIComponent(runId)}/instructions` : null,
-    { refreshInterval: 3000 },
+    { refreshInterval: TERMINAL_RUN_STATUSES.has(runStatus) ? 0 : 10000 },
   );
   const [body, setBody] = useState("");
   const [busy, setBusy] = useState(false);
