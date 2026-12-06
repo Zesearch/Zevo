@@ -90,10 +90,11 @@ class HeartbeatDTO(BaseModel):
 
 
 def _dto(h: HeartbeatRun, result_output: dict | None = None, mid_training: dict | None = None,
-         training_finalization: bool = False, repair_source: dict | None = None) -> HeartbeatDTO:
+         training_finalization: bool = False, repair_source: dict | None = None,
+         include_stdout_size: bool = True) -> HeartbeatDTO:
     size = 0
     is_live = h.finished_at is None
-    if h.stdout_path:
+    if include_stdout_size and h.stdout_path:
         p = Path(h.stdout_path)
         if p.exists():
             try:
@@ -185,12 +186,21 @@ async def _result_outputs(
     }
 
 
+async def _adaptive_lifecycles(db: AsyncSession, ticket_ids) -> dict[str, dict]:
+    # Timeline labels need two small branches, never generation samples or
+    # the complete lifecycle repeated for every supervisor ticket.
+    rows = (await db.execute(select(Ticket.id,
+        Run.lifecycle["adaptive_training_requests"], Run.lifecycle["adaptive_checkpoints"])
+        .join(Run, Run.id == Ticket.run_id).where(Ticket.id.in_(ticket_ids)))).all()
+    return {id: {"adaptive_training_requests": requests or {}, "adaptive_checkpoints": checkpoints or {}}
+            for id, requests, checkpoints in rows}
+
+
 async def _mid_training_contexts(db: AsyncSession, rows: list[HeartbeatRun]) -> dict[str, dict]:
     ids = {row.ticket_id for row in rows if row.agent_id == "orchestrator"}
     if not ids:
         return {}
-    lifecycles = dict((await db.execute(select(Ticket.id, Run.lifecycle)
-        .join(Run, Run.id == Ticket.run_id).where(Ticket.id.in_(ids)))).all())
+    lifecycles = await _adaptive_lifecycles(db, ids)
     contexts = {}
     for row in rows:
         requests = (lifecycles.get(row.ticket_id) or {}).get("adaptive_training_requests", {})
@@ -231,8 +241,7 @@ async def _training_finalizations(db: AsyncSession, rows: list[HeartbeatRun]) ->
     legacy = [row for row in trains if row.id not in flags and row.activation_phase == "continue"]
     if not legacy:
         return flags
-    lifecycles = dict((await db.execute(select(Ticket.id, Run.lifecycle)
-        .join(Run, Run.id == Ticket.run_id).where(Ticket.id.in_({row.ticket_id for row in legacy})))).all())
+    lifecycles = await _adaptive_lifecycles(db, {row.ticket_id for row in legacy})
     from zevo.engine.run.adaptive_training import is_training_finalization
     for row in legacy:
         lifecycle = lifecycles.get(row.ticket_id) or {}
@@ -324,7 +333,7 @@ async def list_heartbeats(
     contexts = await _mid_training_contexts(db, rows)
     finalizations = await _training_finalizations(db, rows)
     repairs = await _repair_sources(db, rows)
-    return [_dto(row, outputs.get(row.id), contexts.get(row.id), finalizations.get(row.id, False), repairs.get(row.id)) for row in rows]
+    return [_dto(row, outputs.get(row.id), contexts.get(row.id), finalizations.get(row.id, False), repairs.get(row.id), include_stdout_size=False) for row in rows]
 
 
 @router.get("/heartbeats/{heartbeat_id}", response_model=HeartbeatDTO)
@@ -389,6 +398,28 @@ async def cancel_heartbeat(
     }
 
 
+def _read_stdout(path: Path, tail: int) -> str:
+    try:
+        if tail <= 0:
+            return path.read_text(encoding="utf-8", errors="replace")
+        # Seek backwards instead of reading gigabytes for a short tail.
+        with path.open("rb") as handle:
+            handle.seek(0, 2)
+            position = handle.tell()
+            chunks = []
+            lines = 0
+            while position > 0 and lines <= tail:
+                size = min(position, 65536)
+                position -= size
+                handle.seek(position)
+                chunk = handle.read(size)
+                chunks.append(chunk)
+                lines += chunk.count(b"\n")
+        return "\n".join(b"".join(reversed(chunks)).decode("utf-8", errors="replace").splitlines()[-tail:])
+    except FileNotFoundError:
+        return ""
+
+
 @router.get("/heartbeats/{heartbeat_id}/stdout", response_class=PlainTextResponse)
 async def heartbeat_stdout(
     heartbeat_id: str,
@@ -403,11 +434,5 @@ async def heartbeat_stdout(
         raise HTTPException(404, f"heartbeat {heartbeat_id} not found")
     if not r.stdout_path:
         return ""
-    p = Path(r.stdout_path)
-    if not p.exists():
-        return ""
-    text = p.read_text(encoding="utf-8", errors="replace")
-    if tail > 0:
-        lines = text.splitlines()
-        text = "\n".join(lines[-tail:])
-    return text
+    from fastapi.concurrency import run_in_threadpool
+    return await run_in_threadpool(_read_stdout, Path(r.stdout_path), tail)

@@ -23,11 +23,35 @@ test('each dataset has status and independently scoped examples, including pendi
       olympiad: {status: 'running', planned_max_new_tokens: 4096, evidence_scope: 'previous'},
     },
   }}));
-  assert.match(html, /aime · Remeasurement skipped/);
+  assert.doesNotMatch(html, /aime|Remeasurement skipped|old example/);
   assert.match(html, /olympiad · Remeasurement in progress/);
-  assert.match(html, /Previous measurement: 4096 tokens/);
-  assert.match(html, /90.9%/);
-  assert.match(html, /old example/);
   assert.match(html, /Waiting for output examples/);
-  assert.equal((html.match(/<summary class="cursor-pointer">Output examples/g) || []).length, 2);
+  assert.equal((html.match(/<summary class="cursor-pointer">(?:Previous|Current) output examples/g) || []).length, 2);
+});
+
+ test('completed examples render and validation notice is absent', () => {
+  const html = renderToStaticMarkup(React.createElement(GenerationReport, { report: {
+    lane: 'optimization', benchmarks: {CaseHOLD: {status: 'completed', evidence_scope: 'current',
+      examples: [{beginning: 'response start', ending: 'response end'}]}}
+  }}));
+  assert.match(html, /response start/);
+  assert.match(html, /response end/);
+  assert.doesNotMatch(html, /available to Orchestrator/);
+ });
+ test('entirely skipped reports render nothing', () => {
+  const html = renderToStaticMarkup(React.createElement(GenerationReport, { report: {
+    benchmarks: {one: {status: 'retained'}, two: {status: 'skipped'}}
+  }}));
+  assert.equal(html, '');
+ });
+
+test('comparison keeps previous and current metrics and samples separate', () => {
+  const html = renderToStaticMarkup(React.createElement(GenerationReport, { report: {benchmarks: {
+    math: {status: 'completed', previous: {max_new_tokens: 4096, fraction: .122,
+      repetition: {repetitive_fraction_of_truncated: .909}, examples: [{beginning: 'before', ending: 'old'}]},
+      current: {max_new_tokens: 8192, fraction: .056,
+      repetition: {repetitive_fraction_of_truncated: .75}, examples: [{beginning: 'after', ending: 'new'}]}}
+  }}}));
+  for (const value of ['4,096', '8,192', '12.2%', '5.6%', '90.9%', '75.0%', 'Previous output examples', 'Current output examples', 'before', 'after'])
+    assert.ok(html.includes(value), value);
 });

@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from zevo.db import HeartbeatRun, InfraInstance, Run, Ticket
 from zevo.engine.cost.pricing import gpu_hourly
@@ -141,7 +142,9 @@ class BudgetSnapshot:
 
 async def snapshot_for_run(session: AsyncSession, run_id: str) -> BudgetSnapshot:
     """Cheap (~2 queries) snapshot of where a run stands cost-wise."""
-    run = (await session.execute(select(Run).where(Run.id == run_id))).scalar_one_or_none()
+    run = (await session.execute(select(Run).options(load_only(Run.id, Run.max_cost_usd, Run.max_runtime_hours,
+        Run.max_queue_wait_hours, Run.iterations_completed, Run.started_at, Run.finished_at,
+        raiseload=True)).where(Run.id == run_id))).scalar_one_or_none()
     if run is None:
         return BudgetSnapshot(
             max_cost_usd=0.0,

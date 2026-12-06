@@ -976,8 +976,8 @@ async def _run_stats(db: AsyncSession, name: str) -> dict[tuple, dict]:
     from zevo.db.models import Ticket
 
     runs = (await db.execute(
-        select(Run).where(Run.task_name == name).order_by(Run.started_at.desc())
-    )).scalars().all()
+        select(Run.id, Run.supervisor_ticket_id, Run.iteration_budget, Run.max_cost_usd, Run.stop_threshold, Run.started_at, Run.run_name, Run.champion_test_score, Run.metric_direction).where(Run.task_name == name).order_by(Run.started_at.desc())
+    )).all()
     # Which of them the reported score may come from. The rest still COUNT as
     # runs of the setting; they just cannot supply `best_test_score`, because the
     # number they carry was measured on the set they tuned on. Same rule as the

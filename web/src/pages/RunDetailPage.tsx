@@ -1048,7 +1048,7 @@ function StageDetail({ ticketId, heartbeatId, midTrainingTicketId, checkpointTic
           )}
           {reviewingRepair && <p className="mb-3 text-sm text-slate-300">{picked?.action_summary || "Reviewing this stage's recovery."}</p>}
           {!reviewingRepair && <>
-          {["inference", "evaluation"].includes(t.agent_id) && <LazyGenerationReport ticketId={t.id} status={t.status} />}
+          {t.has_generation_report && ["inference", "evaluation"].includes(t.agent_id) && <LazyGenerationReport ticketId={t.id} status={t.status} attempts={t.measurement_attempts} heartbeatId={picked?.id} heartbeats={chronological} />}
           <ExecutionPhase events={t.agent_id === "inference" ? inferenceEvents : phaseEvents} agent={t.agent_id} active={phaseActive} workload={selectedWorkload} />
           <BenchmarkStageProgress ticket={t} events={inferenceEvents} useCurrentAttempt={useCurrentAttempt} active={phaseActive} />
           {t.agent_id === "evaluation" && (

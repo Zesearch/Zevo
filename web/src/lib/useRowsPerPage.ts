@@ -31,9 +31,9 @@ import { useEffect, useState } from "react";
 export function useRowsPerPage(
   el: HTMLElement | null,
   rowHeight: number,
-  { min = 3, max = 100 }: { min?: number; max?: number } = {},
+  { min = 3, max = 100, waitForMeasure = false }: { min?: number; max?: number; waitForMeasure?: boolean } = {},
 ): number {
-  const [rows, setRows] = useState(min);
+  const [rows, setRows] = useState(waitForMeasure ? 0 : min);
 
   useEffect(() => {
     if (!el) return;
