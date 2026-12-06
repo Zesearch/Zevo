@@ -88,7 +88,7 @@ async def test_detail_never_hashes_input_files_and_preserves_remeasurement_label
 async def test_report_view_obeys_visibility_and_avoids_loading_execution_history(client, monkeypatch):
     from zevo.engine.run import remeasurement
     monkeypatch.setattr(remeasurement, 'generation_report_for_ticket',
-                        lambda run, ticket: {'benchmarks': {'math': {'examples': [{'beginning': 'sample'}]}}})
+                        lambda run, ticket, revision=None: {'benchmarks': {'math': {'examples': [{'beginning': 'sample'}]}}})
     response = await client.get('/tickets/infer-001?view=generation_report')
     assert response.status_code == 200, response.text
     assert response.json()['generation_report']['benchmarks']['math']['examples']
@@ -260,3 +260,64 @@ def test_postgres_timeline_projection_excludes_samples_and_large_run_columns():
         assert 'input_snapshot' not in sql and 'runs.history' not in sql
         assert 'measurement_evidence' not in sql and 'examples' not in sql
         assert 'evaluation_script' not in sql
+
+@pytest.mark.asyncio
+async def test_legacy_report_recovers_only_revision_bound_statistics(monkeypatch):
+    from copy import deepcopy
+    from zevo.db.models import WorkProduct
+    from zevo.engine.run import remeasurement as rm
+    monkeypatch.setattr(rm, 'load_inference_config', lambda _: (_ for _ in ()).throw(OSError()))
+    engine = create_async_engine('sqlite+aiosqlite:///:memory:')
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    async with async_sessionmaker(engine, expire_on_commit=False)() as db:
+        def batch(revision):
+            return {'id': revision, 'status': 'published', 'configs': {'math': '/archived'},
+                    'cohort': [{'source_id': 'infer', 'inference_id': 'infer', 'evaluation_id': 'eval',
+                                'evaluation_predictions': {'math': f'pred-{revision}'},
+                                'originals': {'math': {'evidence': {'fraction': .4}}}}]}
+        run = Run(id='legacy', metric='accuracy', task_name='test',
+                  lifecycle={rm.KEY: [batch('first'), batch('second')]})
+        ticket = Ticket(id='infer', run_id='legacy', agent_id='inference', lane='optimization')
+        evaluation = Ticket(id='eval', run_id='legacy', agent_id='evaluation', lane='optimization')
+        db.add_all([run, ticket, evaluation])
+        for revision, fraction in [('first', .2), ('second', 0)]:
+            path = f'/run/measurement-attempts/{revision}/suite/000'
+            db.add_all([
+                WorkProduct(id=f'pred-{revision}', ticket_id='infer', role='predictions', path=path+'/predictions.csv'),
+                WorkProduct(ticket_id='infer', role='generation_diagnostics', path=path+'/generation_diagnostics.json',
+                            meta={'suite_member_name': 'math', 'truncation_analysis': {
+                                'fraction': fraction, 'max_new_tokens': 1024,
+                                'repetition': {'repetitive_fraction_of_truncated': 0}}}),
+            ])
+        # A newer unscoped product must not bleed into either revision.
+        db.add(WorkProduct(ticket_id='infer', role='generation_diagnostics', path='/run/suite/000/diagnostics.json',
+                           meta={'suite_member_name': 'math', 'truncation_analysis': {'fraction': .99}}))
+        await db.commit()
+        original = deepcopy(run.lifecycle)
+        for revision, fraction in [('first', .2), ('second', 0)]:
+            for t in [ticket, evaluation]:
+                report = await rm.load_generation_report(db, run, t, revision)
+                member = report['benchmarks']['math']
+                assert member['current']['fraction'] == fraction
+                assert member['current']['repetition']['repetitive_fraction_of_truncated'] == 0
+                assert member['previous']['fraction'] == .4
+        assert run.lifecycle == original
+        assert not db.dirty
+        assert await rm.load_generation_report(db, run, ticket, 'missing') == {}
+        # A mismatched bound prediction must not be recovered by time or member alone.
+        run.lifecycle[rm.KEY][0]['cohort'][0]['evaluation_predictions']['math'] = 'pred-second'
+        report = await rm.load_generation_report(db, run, ticket, 'first')
+        assert report['benchmarks']['math']['current'] == {}
+        # Conflicting metadata for the same revision must not silently win.
+        db.add(WorkProduct(ticket_id='infer', role='generation_diagnostics',
+                           path='/run/measurement-attempts/second/suite/000/other.json',
+                           meta={'suite_member_name': 'math', 'truncation_analysis': {'fraction': .9}}))
+        await db.flush()
+        report = await rm.load_generation_report(db, run, ticket, 'second')
+        assert report['benchmarks']['math']['current'] == {}
+        # Modern saved evidence always wins over the legacy artifacts.
+        run.lifecycle[rm.KEY][1]['cohort'][0]['measurement_evidence'] = {'math': {'fraction': .1}}
+        report = await rm.load_generation_report(db, run, ticket, 'second')
+        assert report['benchmarks']['math']['current']['fraction'] == .1
+    await engine.dispose()

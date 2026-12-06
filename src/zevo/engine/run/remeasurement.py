@@ -1167,6 +1167,62 @@ def generation_report_for_ticket(run: Run, ticket: Ticket, revision: str | None 
             "benchmarks": members, "batch_status": batch["status"]}
 
 
+async def load_generation_report(
+    session: AsyncSession, run: Run, ticket: Ticket, revision: str | None = None,
+) -> dict:
+    """Read legacy statistics without changing history or scanning artifact files.
+
+    Old published cohorts predate measurement_evidence. Recover only diagnostics
+    in the selected revision's directory, alongside its bound evaluation input.
+    Never use the latest product for a ticket reused across revisions.
+    """
+    report = generation_report_for_ticket(run, ticket, revision=revision)
+    selected = report.get("revision")
+    if not selected:
+        return report
+    batch = next((b for b in batches(run) if b["id"] == selected), None)
+    if not batch or batch.get("status") != "published":
+        return report
+    item = next((i for i in batch.get("cohort", [])
+                 if ticket.id in (i.get("inference_id"), i.get("evaluation_id"))), {})
+    missing = {name for name, ev in report.get("benchmarks", {}).items()
+               if ev.get("status") == "completed" and not ev.get("current")}
+    if not missing or not item.get("evaluation_predictions"):
+        return report
+    products = list((await session.scalars(select(WorkProduct).where(
+        WorkProduct.ticket_id == item["inference_id"],
+        WorkProduct.role.in_(["generation_diagnostics", "predictions"]),
+    ).order_by(WorkProduct.created_at.desc()))).all())
+    by_id = {p.id: p for p in products}
+    for name in missing:
+        prediction = by_id.get(item["evaluation_predictions"].get(name))
+        if prediction is None or prediction.role != "predictions":
+            continue
+        candidates = []
+        for product in products:
+            meta = product.meta or {}
+            parts = Path(product.path).parts
+            if (product.role != "generation_diagnostics"
+                    or meta.get("suite_member_name") != name
+                    or meta.get("diagnostic_only")
+                    or not any(parts[j:j + 2] == ("measurement-attempts", selected)
+                               for j in range(len(parts) - 1))
+                    or Path(product.path).parent != Path(prediction.path).parent):
+                continue
+            evidence = meta.get("truncation_analysis")
+            if isinstance(evidence, dict) and evidence.get("fraction") is not None:
+                candidates.append(evidence)
+        # Duplicated retained pointers may refer to the same immutable evidence;
+        # conflicting snapshots are ambiguous and must remain unavailable.
+        if not candidates or any(ev != candidates[0] for ev in candidates[1:]):
+            continue
+        evidence = deepcopy(candidates[0])
+        report["benchmarks"][name].update(
+            evidence, current=evidence, evidence_scope="current",
+        )
+    return report
+
+
 def record_generation_report(run: Run, ticket: Ticket, evidence: dict, *, batch: dict | None = None) -> None:
     problematic = deepcopy(evidence)
     trigger = batch and ticket.id == batch.get("trigger_id")
