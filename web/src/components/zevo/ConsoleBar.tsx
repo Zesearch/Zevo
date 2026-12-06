@@ -112,9 +112,9 @@ function Vital({ label, value, live = false }: { label: string; value: string; l
 }
 
 export function ConsoleBar() {
-  const { data: stats, error: runsError } = useSWR<RunStatistics>("/api/runs/statistics", { refreshInterval: 4000 });
+  const { data: stats, error: runsError } = useSWR<RunStatistics>("/api/runs/statistics", { refreshInterval: 15000 });
   const { data: registry, error: modelsError } = useSWR<ModelDTO[]>("/api/models");
-  const { data: cost, error: costError } = useSWR<CostTotal>("/api/cost/total", { refreshInterval: 15000 });
+  const { data: cost, error: costError } = useSWR<CostTotal>("/api/cost/total?window=all", { refreshInterval: 15000 });
 
   const runsKnown = !!stats && !runsError;
   const active = runsKnown ? stats.active : null;

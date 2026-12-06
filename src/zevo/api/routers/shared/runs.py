@@ -33,6 +33,7 @@ from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import asc, case, delete as sa_delete, desc, func, or_, select, update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from zevo.api.config import settings
 from zevo.api.compute_defaults import (
@@ -827,8 +828,10 @@ async def _costs_for_runs(db: AsyncSession, runs: list[Run]) -> dict[str, float]
     now = datetime.now(timezone.utc)
     ends = {r.id: (r.finished_at or now) for r in runs}
     infra = (await db.execute(
-        select(InfraInstance).where(InfraInstance.run_id.in_(ids))
-    )).scalars().all()
+        select(InfraInstance.run_id, InfraInstance.provider, InfraInstance.created_at,
+               InfraInstance.released_at, InfraInstance.dph, InfraInstance.gpu_name,
+               InfraInstance.gpu_count).where(InfraInstance.run_id.in_(ids), InfraInstance.provider == "cloud")
+    )).all()
     for i in infra:
         if not i.created_at or not is_rented(i.provider):
             continue
@@ -864,10 +867,10 @@ async def _queue_wait_state_for_runs(
     if not ids:
         return {}, set()
     rows = (await db.execute(
-        select(InfraInstance).where(
+        select(InfraInstance.run_id, InfraInstance.created_at, InfraInstance.ready_at, InfraInstance.released_at).where(
             InfraInstance.run_id.in_(ids), InfraInstance.provider == "cluster",
         )
-    )).scalars().all()
+    )).all()
     now = datetime.now(timezone.utc)
     def aware(value: datetime) -> datetime:
         return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
@@ -1145,7 +1148,7 @@ async def run_status_counts(db: AsyncSession = Depends(get_db)) -> dict[str, int
 async def list_run_instructions(
     run_id: str, db: AsyncSession = Depends(get_db),
 ) -> list[RunInstructionDTO]:
-    if (await db.get(Run, run_id)) is None:
+    if (await db.scalar(select(Run.id).where(Run.id == run_id))) is None:
         raise HTTPException(404, f"run {run_id} not found")
     rows = (await db.execute(
         select(RunInstruction)
@@ -1239,7 +1242,12 @@ async def get_run(
     is no caller-controlled reveal flag, so the optimization loop cannot opt
     itself into held-out state.
     """
-    r = (await db.execute(select(Run).where(Run.id == run_id))).scalar_one_or_none()
+    if compact:
+        from zevo.api.run_projection import detail_columns, detail_run
+        row = (await db.execute(select(*detail_columns(db.bind.dialect.name)).where(Run.id == run_id))).mappings().one_or_none()
+        r = detail_run(row) if row is not None else None
+    else:
+        r = (await db.execute(select(Run).where(Run.id == run_id))).scalar_one_or_none()
     if r is None:
         raise HTTPException(404, f"run {run_id} not found")
     reveal_holdout = (
@@ -1355,7 +1363,13 @@ async def get_run_input_changes(
     # it to optimization agents, including after the Run finishes.
     if not is_trusted_ui_request(request):
         raise HTTPException(403, "Input comparisons are available in the dashboard only")
-    run = (await db.execute(select(Run).where(Run.id == run_id))).scalar_one_or_none()
+    fields = [Run.id, Run.input_snapshot, Run.task_name, Run.task_objective, Run.started_at]
+    if hasattr(Run, "task_id"):
+        fields.append(Run.task_id)
+    if not summary_only:
+        fields.append(Run.holdout)
+    run = (await db.execute(select(Run).options(load_only(*fields, raiseload=True))
+                           .where(Run.id == run_id))).scalar_one_or_none()
     if run is None:
         raise HTTPException(404, f"run {run_id} not found")
     from fastapi.concurrency import run_in_threadpool
@@ -3289,7 +3303,7 @@ async def get_run_budget(
     """Live cost and wall-clock snapshot. Orchestrator GETs this before
     another iteration; the backend also enforces already-exhausted hard caps."""
     from zevo.engine.cost.budget import snapshot_for_run
-    r = (await db.execute(select(Run).where(Run.id == run_id))).scalar_one_or_none()
+    r = (await db.execute(select(Run.id).where(Run.id == run_id))).scalar_one_or_none()
     if r is None:
         raise HTTPException(404, f"run {run_id} not found")
     snap = await snapshot_for_run(db, run_id)
@@ -3353,7 +3367,7 @@ async def get_run_cost_breakdown(
     """
     from zevo.engine.cost.budget import cost_breakdown_for_run
 
-    r = (await db.execute(select(Run).where(Run.id == run_id))).scalar_one_or_none()
+    r = (await db.execute(select(Run.id).where(Run.id == run_id))).scalar_one_or_none()
     if r is None:
         raise HTTPException(404, f"run {run_id} not found")
     breakdown = await cost_breakdown_for_run(db, run_id)
@@ -3421,7 +3435,7 @@ async def list_run_scores(
 ) -> ScoreSeries:
     """Return validation scores while active and test scores after completion."""
     from zevo.db import ScoreEvent
-    r = (await db.execute(select(Run).where(Run.id == run_id))).scalar_one_or_none()
+    r = (await db.execute(select(Run).options(load_only(Run.id, Run.status, Run.validation_metric_direction, Run.champion_test_score, raiseload=True)).where(Run.id == run_id))).scalar_one_or_none()
     if r is None:
         raise HTTPException(404, f"run {run_id} not found")
     rows = (await db.execute(

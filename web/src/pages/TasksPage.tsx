@@ -123,7 +123,7 @@ function TestFiles({ t }: { t: TaskSummary }) {
 }
 
 export function TasksPage() {
-  const { data: tasks = [], isLoading, mutate } = useSWR<TaskSummary[]>("/api/tasks", { refreshInterval: 5000 });
+  const { data: tasks = [], isLoading, error: loadError, mutate } = useSWR<TaskSummary[]>("/api/tasks", { refreshInterval: 5000 });
   const [busy, setBusy] = useState<string>("");
   const [creating, setCreating] = useState(false);
   // The row being edited, or null. Held as the row itself rather than a name so
@@ -263,7 +263,7 @@ export function TasksPage() {
         )}
       </div>
 
-      {isLoading ? (
+      {loadError && !tasks.length ? <p role="alert">Could not load tasks. <button className="btn" onClick={() => void mutate()}>Retry</button></p> : isLoading ? (
         <div className="text-sm text-slate-500">loading…</div>
       ) : tasks.length === 0 ? (
         <Bezel className="p-12 text-center">

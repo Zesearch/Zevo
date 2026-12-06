@@ -86,7 +86,9 @@ async def cost_total(
     # user's own machines — holding them is not money spent.
     now = datetime.now(timezone.utc)
     ends = dict((await db.execute(select(Run.id, Run.finished_at))).all())
-    rows = (await db.execute(select(InfraInstance))).scalars().all()
+    rows = (await db.execute(select(InfraInstance.run_id, InfraInstance.provider,
+        InfraInstance.created_at, InfraInstance.released_at, InfraInstance.dph,
+        InfraInstance.gpu_name, InfraInstance.gpu_count).where(InfraInstance.provider == "cloud"))).all()
     gpu_usd = 0.0
     for r in rows:
         if not r.created_at:

@@ -103,7 +103,7 @@ function FileList({ files }: { files: { name: string; remote: RemoteFileDTO | nu
 }
 
 export function FilesPage() {
-  const { data: fileSets = [], mutate, error: loadError } = useSWR<FileSetDTO[]>("/api/files");
+  const { data: fileSets = [], mutate, error: loadError, isLoading } = useSWR<FileSetDTO[]>("/api/files");
   const [busy, setBusy] = useState("");
 
   async function deleteFileSet(name: string) {
@@ -311,7 +311,8 @@ export function FilesPage() {
             </Bezel>
           </button>
         ))}
-        {matches.length === 0 && !loadError && (
+        {isLoading && <p role="status">Loading files…</p>}
+        {matches.length === 0 && !loadError && !isLoading && (
           <div className="col-span-full rounded-bezel border border-dashed border-hair p-12 text-center text-sm text-slate-500">
             {fileSets.length === 0
               ? "No files yet. Upload a CSV or JSONL to get started."

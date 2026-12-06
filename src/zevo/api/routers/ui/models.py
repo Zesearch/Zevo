@@ -130,7 +130,8 @@ async def _run_outcomes(db: AsyncSession, run_ids: list[str]) -> dict[str, dict[
     ids = [r for r in set(run_ids) if r]
     if not ids:
         return {}
-    rows = (await db.execute(select(Run).where(Run.id.in_(ids)))).scalars().all()
+    rows = (await db.execute(select(Run.id, Run.history, Run.validation_metric_direction,
+        Run.champion_test_score, Run.metric_direction).where(Run.id.in_(ids)))).all()
     out: dict[str, dict[str, float | None]] = {}
     for run in rows:
         baseline, _ = baseline_and_best_test(

@@ -169,7 +169,7 @@ export function RunsPage() {
   // Held in state, not a ref: the hook has to re-measure when the list
   // actually mounts, and a ref object never changes identity.
   const [listEl, setListEl] = useState<HTMLDivElement | null>(null);
-  const fits = useRowsPerPage(listEl, RUN_ROW_PX, { min: 3, max: 100 });
+  const fits = useRowsPerPage(listEl, RUN_ROW_PX, { min: 3, max: 100, waitForMeasure: true });
   const pageSize = pageSizePref || fits;
   const [page, setPage] = useState(0);
   // Search, sort and grouping all run server-side: filtering the page the
@@ -181,6 +181,11 @@ export function RunsPage() {
   // there, while an explicit URL query (including q=) takes precedence.
   const [params, setParams] = useSearchParams({ q: lastRunListView.query });
   const query = params.get("q") ?? "";
+  const [search, setSearch] = useState(query);
+  useEffect(() => {
+    const timer = window.setTimeout(() => { setSearch(query); setPage(0); }, 250);
+    return () => window.clearTimeout(timer);
+  }, [query]);
   const setQuery = (v: string) =>
     setParams(previous => {
       const next = new URLSearchParams(previous);
@@ -219,9 +224,9 @@ export function RunsPage() {
     taskPeek ? `/api/runs/${taskPeek.id}/request` : null,
   );
 
-  const { data, mutate, error: loadError, isLoading } = useSWR(
-    `/api/runs?compact=true&limit=${pageSize}&offset=${page * pageSize}`
-      + `&q=${encodeURIComponent(query.trim())}&sort=${sort}&order=${order}&group=${group}&${filters}`,
+  const { data, mutate, error: loadError, isLoading, isValidating } = useSWR(
+    pageSize > 0 ? `/api/runs?compact=true&limit=${pageSize}&offset=${page * pageSize}`
+      + `&q=${encodeURIComponent(search.trim())}&sort=${sort}&order=${order}&group=${group}&${filters}` : null,
     fetchPage,
     // keepPreviousData holds the old rows while the next page loads, so paging
     // doesn't flash an empty table every three seconds of polling.
@@ -245,9 +250,9 @@ export function RunsPage() {
 
   const runs = data?.items ?? [];
   const total = data?.total ?? 0;
-  const pageCount = Math.max(1, Math.ceil(total / pageSize));
+  const pageCount = Math.max(1, Math.ceil(total / (pageSize || 1)));
   const visiblePage = Math.min(page, pageCount - 1);
-  const correctingPage = page !== visiblePage;
+  const correctingPage = !!data && !isLoading && page !== visiblePage;
   useEffect(() => {
     // Polling can remove the final page; auto sizing can reduce the page count
     // when the window grows. Refetch a valid page in both cases.
@@ -393,7 +398,9 @@ export function RunsPage() {
       </div>
 
       {loadError && <div role="alert" className="mb-4 rounded border border-coral-500/40 p-3 text-coral-300">Could not refresh runs. {data ? "Showing the last loaded results." : "Your run history is unavailable."} <button className="btn ml-2" onClick={() => void mutate()}>Retry</button></div>}
-      {correctingPage || (isLoading && (!data || runs.length === 0)) ? <Bezel className="p-12">Loading runs…</Bezel> : loadError && !data ? null : runs.length === 0 && total === 0 ? (
+      <div className="h-6 text-xs text-dim" role="status">{((isValidating && data) || query !== search) ? "Updating runs… Showing the previous results until ready." : ""}</div>
+      <div ref={setListEl} aria-busy={isLoading || isValidating}>
+      {!pageSize || correctingPage || (isLoading && (!data || runs.length === 0)) ? <Bezel className="p-12">Loading runs…</Bezel> : loadError && !data ? null : runs.length === 0 && total === 0 ? (
         <Bezel className="p-12 text-center">
           <p className="text-sm text-slate-500">{filters.size ? "No runs match your filters." : query ? "No runs match your search." : "No runs on record yet."}</p>
           <button onClick={() => {
@@ -404,7 +411,7 @@ export function RunsPage() {
           </button>
         </Bezel>
       ) : (
-        <div ref={setListEl} className="stagger flex flex-col gap-2.5">
+        <div className="flex flex-col gap-2.5">
           {runs.map((r, i) => (
             <Fragment key={r.id}>
             {groupedByStatus && (i === 0 || runs[i - 1].status !== r.status) && (
@@ -422,9 +429,8 @@ export function RunsPage() {
                     page count answered a question nobody asked. */}
                 <span className="font-mono text-2xs text-slate-500">
                   {(() => {
-                    const n = taskCounts?.[r.task_name]
-                      ?? runs.filter((x) => x.task_name === r.task_name).length;
-                    return `${n} run${n === 1 ? "" : "s"}`;
+                    const n = taskCounts?.[r.task_name];
+                    return n == null ? "…" : `${n} run${n === 1 ? "" : "s"}`;
                   })()}
                 </span>
               </div>
@@ -514,6 +520,8 @@ export function RunsPage() {
       {/* What the run was given, without losing your place in the list.
           Same order the Tasks page uses: what it is, how it was set up, what it
           was fed. */}
+      </div>
+
       <Modal
         open={!!taskPeek}
         title={taskPeek?.name ?? ""}
@@ -713,7 +721,7 @@ export function RunsPage() {
         )}
       </Modal>
 
-      <div className="mt-auto">
+      <div className="mt-auto min-h-[72px]">
         <Pager
           total={total} first={first} last={last} page={visiblePage} pageCount={pageCount}
           pageSizePref={pageSizePref} sizes={PAGE_SIZES}

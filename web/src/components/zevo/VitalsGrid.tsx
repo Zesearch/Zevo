@@ -62,9 +62,9 @@ const WINDOWS = [
 export function VitalsGrid() {
   const [costWindow, setCostWindow] = useState<string>("all");
   const [timeWindow, setTimeWindow] = useState<string>("all");
-  const { data: stats, error: runsError, isLoading: runsLoading } = useSWR<RunStatistics>("/api/runs/statistics", { refreshInterval: 4000 });
-  const { data: registry = [], error: modelsError } = useSWR<ModelDTO[]>("/api/models");
-  const { data: cost } = useSWR<CostTotal>(
+  const { data: stats, error: runsError, isLoading: runsLoading } = useSWR<RunStatistics>("/api/runs/statistics", { refreshInterval: 15000 });
+  const { data: registry, error: modelsError } = useSWR<ModelDTO[]>("/api/models");
+  const { data: cost, error: costError } = useSWR<CostTotal>(
     `/api/cost/total?window=${costWindow}`, { refreshInterval: 15000 });
 
   const active = stats?.active ?? 0;
@@ -75,7 +75,7 @@ export function VitalsGrid() {
   // Count what the Models page actually shows: models that trace back to a
   // run. Counting the raw table made this tile disagree with the page it links
   // to (8 here, 5 there).
-  const models = registry.length;
+  const models = registry?.length;
   const totalTime = stats?.runtime_seconds[timeWindow] ?? 0;
 
   return (
@@ -93,7 +93,7 @@ export function VitalsGrid() {
           strongLabel
           hint={
             <span className="text-slate-100">
-              {failed > 0
+              {!stats ? runsError ? "Unavailable" : "Loading runs…" : failed > 0
                 ? `${total} runs · ${succeeded} succeeded · ${failed} failed`
                 : `${total} run${total === 1 ? "" : "s"}`}
             </span>
@@ -101,7 +101,7 @@ export function VitalsGrid() {
         />
       </Tile>
       <Tile to="/models">
-        <Readout label="SAVED MODELS" value={modelsError ? "—" : models} tone="brass" size="lg" strongLabel />
+        <Readout label="SAVED MODELS" value={modelsError || models == null ? "—" : models} tone="brass" size="lg" strongLabel />
       </Tile>
       <Tile>
         <div className="absolute right-4 top-4 flex items-center gap-0.5">
@@ -147,15 +147,15 @@ export function VitalsGrid() {
         </div>
         <Readout
           label="COST"
-          value={fmtCost(cost?.total_usd)}
+          value={cost ? fmtCost(cost.total_usd) : costError ? "Unavailable" : "—"}
           tone="brass"
           size="lg"
           strongLabel
           hint={
             <span className="flex flex-wrap gap-x-3 gap-y-0.5 text-slate-100">
-              <span>Tokens {fmtCost(cost?.agent_usd)}</span>
+              <span>Tokens {cost ? fmtCost(cost.agent_usd) : "—"}</span>
               <span className="flex items-center gap-1">
-                GPU {fmtCost(cost?.gpu_usd)}
+                GPU {cost ? fmtCost(cost.gpu_usd) : "—"}
                 <Note size={14}>
                   Rented cloud GPUs cost money. Your own cluster or allocation does not.
                 </Note>

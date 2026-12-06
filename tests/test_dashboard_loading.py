@@ -188,3 +188,53 @@ def test_generation_report_revision_never_leaks_newer_samples(monkeypatch):
     assert second['benchmarks']['math']['examples'] == ['new sample']
     assert rm.generation_report_for_ticket(run, ticket, revision='missing') == {}
     assert rm.generation_report_for_ticket(run, ticket, revision='') == {}
+
+
+def test_postgres_detail_projects_remeasurement_identity_not_samples():
+    from sqlalchemy import select
+    from sqlalchemy.dialects import postgresql
+    from zevo.api.run_projection import detail_columns
+    sql = str(select(*detail_columns('postgresql')).compile(dialect=postgresql.dialect(),
+                                                          compile_kwargs={'literal_binds': True}))
+    assert 'jsonb_array_elements' in sql
+    assert 'inference_attempt' in sql and 'evaluation_attempt' in sql
+    assert 'active_members' in sql and 'reuse_tickets' in sql
+    assert 'generation_reports' not in sql
+    assert 'measurement_evidence' not in sql
+    assert 'input_snapshot' not in sql
+    assert all(getattr(col, 'name', '') != 'lifecycle' for col in detail_columns('postgresql'))
+
+
+@pytest.mark.asyncio
+async def test_compact_detail_keeps_every_display_field(client):
+    full = (await client.get('/runs/large')).json()
+    compact = (await client.get('/runs/large?compact=true')).json()
+    # Only the intentionally excluded lifecycle branches may differ.
+    full['lifecycle'] = runs._dashboard_lifecycle(full['lifecycle'])
+    assert compact == full
+
+
+def test_log_tail_seeks_without_reading_entire_file(tmp_path, monkeypatch):
+    from zevo.api.routers.ui.heartbeats import _read_stdout
+    from pathlib import Path
+    log = tmp_path / 'large.log'
+    log.write_text('old line\n' * 200_000 + 'first tail\n最后一行\n')
+    def full_read_forbidden(*args, **kwargs):
+        raise AssertionError('tail must not use read_text')
+    monkeypatch.setattr(Path, 'read_text', full_read_forbidden)
+    assert _read_stdout(log, 2) == 'first tail\n最后一行'
+    assert _read_stdout(tmp_path / 'missing', 2) == ''
+
+
+def test_heartbeat_list_can_skip_filesystem_stats(monkeypatch):
+    from zevo.api.routers.ui.heartbeats import _dto
+    from zevo.db import HeartbeatRun
+    from pathlib import Path
+    def no_stat(*args, **kwargs):
+        raise AssertionError('timeline must not stat every log')
+    row = HeartbeatRun(id='h', ticket_id='t', agent_id='train', driver='test', model='m',
+                       stdout_path='/shared/log', exit_code=0, started_at=datetime.now(timezone.utc))
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, 'stat', no_stat)
+        result = _dto(row, include_stdout_size=False)
+    assert result.id == 'h'
