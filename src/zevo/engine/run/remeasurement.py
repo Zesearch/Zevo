@@ -289,17 +289,17 @@ async def _evidence(session: AsyncSession, run: Run, ticket: Ticket) -> dict[str
                     evidence[name]["repetition"] = repetition_evidence(records, outputs)
                     evidence[name]["max_new_tokens"] = config.measurement.max_new_tokens
                     repeated = evidence[name]["repetition"].get("repetitive_row_indices", [])
-                    sample_indices = list(dict.fromkeys([*repeated, *outputs]))[:3]
-                    if len(sample_indices) < 3:
+                    sample_indices = list(dict.fromkeys([*repeated, *outputs]))[:1]
+                    if not sample_indices:
                         with open(pred.path, newline="", encoding="utf-8") as handle:
                             for index, row in enumerate(csv.DictReader(handle)):
                                 if index not in sample_indices:
                                     outputs[index] = row[column]
                                     sample_indices.append(index)
-                                if len(sample_indices) == 3:
+                                if sample_indices:
                                     break
                     evidence[name]["examples"] = [
-                        {"row_index": index, "beginning": outputs[index][:300], "ending": outputs[index][-700:]}
+                        {"row_index": index, "text": outputs[index]}
                         for index in sample_indices if index in outputs
                     ]
                     from hashlib import sha256
@@ -1167,7 +1167,76 @@ def generation_report_for_ticket(run: Run, ticket: Ticket, revision: str | None 
             "benchmarks": members, "batch_status": batch["status"]}
 
 
+def _complete_saved_example(evidence: dict, products: list[WorkProduct]) -> None:
+    """Recover one complete response only from the exact saved predictions."""
+    import hashlib
+    samples = evidence.get("examples") or []
+    if samples and isinstance(samples[0].get("text"), str):
+        evidence["examples"] = samples[:1]
+        return
+    digest = evidence.get("predictions_sha256")
+    if not digest:
+        return
+    parents = {Path(p.path).parent for p in products
+               if p.role == "generation_diagnostics"
+               and (p.meta or {}).get("truncation_analysis", {}).get("predictions_sha256") == digest}
+    paths = {p.path for p in products if p.role == "predictions" and Path(p.path).parent in parents}
+    index = samples[0].get("row_index") if samples else 0
+    if type(index) is not int or index < 0:
+        return
+    for path in paths:
+        try:
+            with open(path, "rb") as handle:
+                actual = hashlib.file_digest(handle, "sha256").hexdigest()
+            if actual != digest:
+                continue
+            configs = {p.path for p in products if p.role == "inference_config"
+                       and Path(p.path).parent == Path(path).parent}
+            if len(configs) != 1:
+                continue
+            config = load_inference_config(next(iter(configs)))
+            column = config.implementation_config.get("raw_output_column", "complete_prediction")
+            csv.field_size_limit(1 << 30)
+            with open(path, newline="", encoding="utf-8") as handle:
+                for row_index, row in enumerate(csv.DictReader(handle)):
+                    if row_index == index:
+                        if isinstance(row.get(column), str):
+                            evidence["examples"] = [{"row_index": index, "text": row[column]}]
+                        return
+        except (OSError, ValueError, KeyError, TypeError, csv.Error):
+            continue
+
+
 async def load_generation_report(
+    session: AsyncSession, run: Run, ticket: Ticket, revision: str | None = None,
+) -> dict:
+    import asyncio
+    report = await _load_generation_report_statistics(session, run, ticket, revision)
+    evidence = [ev for name, member in report.get("benchmarks", {}).items()
+                if member.get("status") not in {"retained", "skipped"}
+                and not report.get("retained_original", {}).get(name)
+                for ev in (member.get("previous", {}), member.get("current", {}))
+                if isinstance(ev, dict) and ev.get("predictions_sha256")
+                and not any(isinstance(sample.get("text"), str) for sample in (ev.get("examples") or [])[:1])]
+    if not evidence:
+        return report
+    batch = next((b for b in batches(run) if b.get("id") == report.get("revision")), {})
+    item = next((i for i in batch.get("cohort", [])
+                 if ticket.id in (i.get("inference_id"), i.get("evaluation_id"))), {})
+    inference_id = item.get("inference_id") or ticket.id
+    products = list((await session.scalars(select(WorkProduct).where(
+        WorkProduct.ticket_id == inference_id,
+        WorkProduct.role.in_(["predictions", "generation_diagnostics", "inference_config"]),
+    ))).all())
+    # Report views read files off the API event loop; timeline projections do not.
+    def fill():
+        for ev in evidence:
+            _complete_saved_example(ev, products)
+    await asyncio.to_thread(fill)
+    return report
+
+
+async def _load_generation_report_statistics(
     session: AsyncSession, run: Run, ticket: Ticket, revision: str | None = None,
 ) -> dict:
     """Read legacy statistics without changing history or scanning artifact files.

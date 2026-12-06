@@ -1581,7 +1581,7 @@ async def test_previous_futile_trial_removes_member_from_replay_plan(scenario):
     assert item['retained_only']
     # Nonrepetitive datasets also have their own available output samples.
     evidence = await rm._evidence(session, run, source)
-    assert evidence['qa']['examples'][0]['beginning'] == 'answer'
+    assert evidence['qa']['examples'][0]['text'] == 'answer'
 
 
 @pytest.mark.parametrize('lane', ['held_out_test', 'optimization'])
