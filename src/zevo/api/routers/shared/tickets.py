@@ -169,6 +169,7 @@ class TicketDetail(TicketDTO):
     measurement_attempt: dict[str, Any] = Field(default_factory=dict)
     measurement_attempts: list[dict[str, Any]] = Field(default_factory=list)
     measurement_members: list[dict[str, str]] | None = None
+    has_generation_report: bool = False
     generation_report: dict[str, Any] = Field(default_factory=dict)
     checkpoint_handoff_failure: dict[str, Any] | None = None
     checkpoint_orchestrations: list[dict[str, Any]] = Field(default_factory=list)
@@ -1483,6 +1484,7 @@ async def get_ticket(
     db: AsyncSession = Depends(get_db),
     include_generation_report: bool = True,
     view: Literal["full", "generation_report"] = "full",
+    revision: str | None = None,
 ) -> TicketDetail:
     t = (await db.execute(select(Ticket).where(Ticket.id == ticket_id))).scalar_one_or_none()
     if t is None:
@@ -1498,11 +1500,13 @@ async def get_ticket(
     if view == "generation_report":
         # Same authorization as the full ticket, without loading its logs,
         # execution metrics, messages, or heartbeat configuration history.
-        from zevo.engine.run.remeasurement import generation_report_for_ticket
+        from zevo.engine.run.remeasurement import generation_report_for_ticket, has_generation_report
         owner = await db.get(Run, t.run_id) if t.run_id else None
         return TicketDetail(
             **_to_dto(t).model_dump(),
-            generation_report=generation_report_for_ticket(owner, t) if owner else {},
+            has_generation_report=has_generation_report(owner, t) if owner else False,
+            generation_report=(generation_report_for_ticket(owner, t, revision=revision)
+                               if revision is not None else generation_report_for_ticket(owner, t)) if owner else {},
             messages=[], notices=[], results=[], work_products=[],
             execution_events=[], resolved_configs={},
         )
@@ -1543,7 +1547,7 @@ async def get_ticket(
     mid_training = validation_summary(t, (owning_run.lifecycle or {}) if owning_run else {}, events)
     from zevo.engine.run.remeasurement import progress_attempts, is_replay
     attempts = progress_attempts(owning_run, t.id) if owning_run else []
-    from zevo.engine.run.remeasurement import generation_report_for_ticket
+    from zevo.engine.run.remeasurement import generation_report_for_ticket, has_generation_report
     report = generation_report_for_ticket(owning_run, t) if owning_run and include_generation_report else {}
     base = _to_dto(t)
     return TicketDetail(
@@ -1553,6 +1557,7 @@ async def get_ticket(
                              if owning_run and t.agent_id == "inference" else None),
         measurement_attempt=attempts[-1] if attempts else {},
         measurement_attempts=attempts,
+        has_generation_report=has_generation_report(owning_run, t) if owning_run else False,
         generation_report=report,
         checkpoint_handoff_failure=next((f for f in
             ((owning_run.lifecycle or {}).get("adaptive_checkpoint_failures", {}) if owning_run else {}).values()

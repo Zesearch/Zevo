@@ -1102,13 +1102,31 @@ def matching_rejected_trial(run: Run, batch: Batch, item: dict, name: str) -> di
     return {}
 
 
-def generation_report_for_ticket(run: Run, ticket: Ticket) -> dict:
+def has_generation_report(run: Run, ticket: Ticket) -> bool:
+    """Check availability without loading configs or copying diagnostic samples."""
+    batch = next((b for b in reversed(batches(run)) if ticket.id in replay_ids(b)), None)
+    if batch is not None:
+        item = next(i for i in batch.get("cohort", [])
+                    if ticket.id in (i.get("inference_id"), i.get("evaluation_id")))
+        return any(not item.get("retained", {}).get(name) for name in batch.get("configs", {}))
+    return any(report.get("ticket_id") == ticket.id and any(
+        item.get("status") not in {"retained", "skipped"}
+        and not report.get("retained_original", {}).get(name)
+        for name, item in report.get("benchmarks", {}).items())
+        for report in (run.lifecycle or {}).get("generation_reports", []))
+
+
+
+def generation_report_for_ticket(run: Run, ticket: Ticket, revision: str | None = None) -> dict:
     """Project current per-member state without presenting an old report as live."""
     old = next((deepcopy(v) for v in (run.lifecycle or {}).get("generation_reports", [])
                 if v["ticket_id"] == ticket.id), {})
-    batch = next((b for b in reversed(batches(run)) if ticket.id in replay_ids(b)), None)
+    batch = next((b for b in reversed(batches(run)) if ticket.id in replay_ids(b)
+                  and (revision is None or b["id"] == revision)), None)
     if not batch:
-        return old
+        return old if revision is None or old.get("revision", "") == revision else {}
+    if revision is not None and old.get("revision") != batch["id"]:
+        old = {}
     item = next(i for i in batch["cohort"] if ticket.id in
                 (i.get("inference_id"), i.get("evaluation_id")))
     members = {}
@@ -1142,6 +1160,8 @@ def generation_report_for_ticket(run: Run, ticket: Ticket) -> dict:
         evidence = deepcopy(current if current and not retained else previous)
         members[name] = {**evidence, "status": status, "reason": reason,
                          "evidence_scope": "current" if current and not retained else "previous",
+                         "previous": deepcopy(previous),
+                         "current": deepcopy(current or {}),
                          "planned_max_new_tokens": tokens}
     return {"ticket_id": ticket.id, "lane": ticket.lane, "revision": batch["id"],
             "benchmarks": members, "batch_status": batch["status"]}

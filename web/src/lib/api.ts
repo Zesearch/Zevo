@@ -585,6 +585,7 @@ export type TicketDetail = TicketDTO & {
   measurement_attempt?: { revision?: string; started_at?: string; active_members?: string[] };
   measurement_attempts?: { revision?: string; started_at?: string; active_members?: string[] }[];
   measurement_members?: { id: string; name: string }[] | null;
+  has_generation_report?: boolean;
   generation_report?: Record<string, unknown>;
   checkpoint_handoff_failure?: { step: number; error: string; first_seen_at: string; attempts: number } | null;
   checkpoint_orchestrations?: CheckpointOrchestrationDTO[];

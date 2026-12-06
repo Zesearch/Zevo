@@ -307,7 +307,7 @@ export function TicketDetailPage() {
       {/* Overview: what it reached, then what it did to get there — the steps
           are read off the transcript below, so they cannot disagree with it. */}
       <Section title="Overview" className="mt-6">
-        {["inference", "evaluation"].includes(tk.agent_id) && <LazyGenerationReport ticketId={tk.id} status={tk.status} />}
+        {tk.has_generation_report && ["inference", "evaluation"].includes(tk.agent_id) && <LazyGenerationReport ticketId={tk.id} status={tk.status} attempts={tk.measurement_attempts} heartbeatId={curHbId} heartbeats={heartbeats} />}
         <StepTimeline
           events={events}
           executionEvents={tk.execution_events || []}
