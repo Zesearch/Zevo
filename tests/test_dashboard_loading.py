@@ -321,3 +321,30 @@ async def test_legacy_report_recovers_only_revision_bound_statistics(monkeypatch
         report = await rm.load_generation_report(db, run, ticket, 'second')
         assert report['benchmarks']['math']['current']['fraction'] == .1
     await engine.dispose()
+
+
+def test_full_example_recovers_original_text_and_rejects_changed_artifact(tmp_path, monkeypatch):
+    import csv
+    import hashlib
+    from types import SimpleNamespace
+    from zevo.engine.run import remeasurement as rm
+    text = 'Beginning\n' + 'A complete middle paragraph.\n' * 100 + 'The real end.'
+    path = tmp_path / 'predictions.csv'
+    with path.open('w', newline='') as handle:
+        writer = csv.DictWriter(handle, fieldnames=['complete_prediction'])
+        writer.writeheader(); writer.writerow({'complete_prediction': text})
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    products = [
+        SimpleNamespace(role='predictions', path=str(path), meta={}),
+        SimpleNamespace(role='generation_diagnostics', path=str(tmp_path/'diagnostics.json'),
+                        meta={'truncation_analysis': {'predictions_sha256': digest}}),
+        SimpleNamespace(role='inference_config', path=str(tmp_path/'config.json'), meta={}),
+    ]
+    monkeypatch.setattr(rm, 'load_inference_config', lambda _: SimpleNamespace(implementation_config={}))
+    evidence = {'predictions_sha256': digest, 'examples': [{'row_index': 0, 'beginning': 'Beginning', 'ending': 'end'}]}
+    rm._complete_saved_example(evidence, products)
+    assert evidence['examples'] == [{'row_index': 0, 'text': text}]
+    path.write_text('different predictions')
+    missing = {'predictions_sha256': digest, 'examples': []}
+    rm._complete_saved_example(missing, products)
+    assert missing['examples'] == []

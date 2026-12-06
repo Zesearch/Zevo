@@ -1,3 +1,5 @@
+import { useState } from "react";
+
 type Evidence = {
   previous?: Evidence;
   current?: Evidence;
@@ -8,7 +10,7 @@ type Evidence = {
   reason?: string;
   evidence_scope?: string;
   repetition?: { repetitive_fraction_of_truncated?: number };
-  examples?: { beginning: string; ending: string }[];
+  examples?: { text?: string; beginning?: string; ending?: string }[];
 };
 
 const statuses: Record<string, string> = {
@@ -34,11 +36,11 @@ export function GenerationReport({ report, expanded = false }: { report?: Record
     item.status !== "retained" && item.status !== "skipped" && !retained[name]);
   if (!visible.length) return null;
   const content = <>
-    {visible.map(([name, item], index) => <details key={name} className="group/dataset mt-3 py-2">
-      <summary className="flex cursor-pointer list-none items-center justify-between gap-3 font-mono [&::-webkit-details-marker]:hidden">
+    {visible.map(([name, item], index) => <details key={name} open className="group/dataset mt-3 py-2">
+      <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-3 gap-y-1 text-sm font-medium [&::-webkit-details-marker]:hidden">
         <span>{index + 1}. {name}{item.status ? ` · ${statuses[item.status] || item.status}` : ""}</span>
-        <span aria-hidden="true" className="w-4 shrink-0 text-center text-dim group-open/dataset:hidden">+</span>
-        <span aria-hidden="true" className="hidden w-4 shrink-0 text-center text-dim group-open/dataset:inline-block">−</span>
+        <span aria-hidden="true" className="text-xs font-normal text-sky-300 group-open/dataset:hidden">Expand</span>
+        <span aria-hidden="true" className="hidden text-xs font-normal text-sky-300 group-open/dataset:inline-block">Collapse</span>
       </summary>
       {(item.reason || retained[name]) && <div className="text-sky-300">{reasons[item.reason || retained[name]] || (item.reason || retained[name]).replaceAll("_", " ")}</div>}
       <MeasurementComparison item={item} />
@@ -52,6 +54,7 @@ export function GenerationReport({ report, expanded = false }: { report?: Record
 
 
 function MeasurementComparison({ item }: { item: Evidence }) {
+  const [examplesOpen, setExamplesOpen] = useState(false);
   const previous = item.previous ?? (item.evidence_scope !== "current" ? item : {});
   const current = item.current ?? (item.evidence_scope === "current" ? item : {});
   const pending = item.status === "running" || item.status === "waiting" || item.status === "paused";
@@ -62,38 +65,41 @@ function MeasurementComparison({ item }: { item: Evidence }) {
     ["Truncated responses", metric(previous.fraction), metric(current.fraction, pending)],
     ["Repetitive among truncated", metric(previous.repetition?.repetitive_fraction_of_truncated), metric(current.repetition?.repetitive_fraction_of_truncated, pending)],
   ];
-  return <>
-    <div className="mt-2 overflow-x-auto">
-      <table className="w-full max-w-md table-fixed text-left text-xs tabular-nums">
-        <colgroup><col className="w-1/2" /><col className="w-1/4" /><col className="w-1/4" /></colgroup>
-        <thead><tr className="border-b border-sky-500/20 text-dim">
-          <th scope="col" className="py-2 pr-4 font-normal">Metric</th>
-          <th scope="col" className="px-3 py-2 font-normal">Previous</th>
-          <th scope="col" className="px-3 py-2 font-normal">Current</th>
-        </tr></thead>
-        <tbody>{rows.map(([label, before, after]) => <tr key={label} className="border-b border-white/5">
-          <th scope="row" className="py-2 pr-4 font-normal">{label}</th>
-          <td className="px-3 py-2">{before}</td><td className="px-3 py-2">{after}</td>
-        </tr>)}</tbody>
-      </table>
-    </div>
-    <details className="group/examples mt-3 pt-2">
-      <summary className="flex max-w-md cursor-pointer list-none items-center justify-between gap-3 font-mono text-dim [&::-webkit-details-marker]:hidden">
-        <span>Output examples</span>
-        <span aria-hidden="true" className="group-open/examples:hidden">Show</span>
-        <span aria-hidden="true" className="hidden group-open/examples:inline-block">Hide</span>
-      </summary>
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <OutputExamples label="Previous" evidence={previous} />
-        <OutputExamples label="Current" evidence={current} pending={pending} />
-      </div>
-    </details>
-  </>;
+  return <div className="mt-3 overflow-x-auto">
+    <table className="w-full table-fixed text-left text-sm tabular-nums">
+      <colgroup><col className="w-[36%]" /><col className="w-[32%]" /><col className="w-[32%]" /></colgroup>
+      <thead>
+        <tr className="border-b border-hair bg-panel/60 text-dim">
+          <th scope="col" className="py-2 pl-2 pr-3 text-xs font-medium">Metric</th>
+          <th scope="col" className="px-2 py-2 text-center text-xs font-medium">Previous</th>
+          <th scope="col" className="px-2 py-2 text-center text-xs font-medium">Current</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map(([label, before, after]) => <tr key={label} className="border-b border-hair/50">
+          <th scope="row" className="py-2 pl-2 pr-3 text-sm font-normal text-dim">{label}</th>
+          <td className="px-2 py-2 text-center">{before}</td>
+          <td className="bg-panel/30 px-2 py-2 text-center font-medium">{after}</td>
+        </tr>)}
+        <tr className="align-top">
+          <th scope="row" className="py-2 pl-2 pr-3 text-sm font-normal">
+            <button type="button" aria-expanded={examplesOpen} onClick={() => setExamplesOpen(!examplesOpen)}
+              className="flex flex-wrap items-center gap-x-3 gap-y-1 text-left text-dim transition-colors hover:text-sky-300">
+              <span>Output examples</span>
+              <span className="text-sky-300">{examplesOpen ? "Hide" : "Show"}</span>
+            </button>
+          </th>
+          <td className="px-2 py-2">{examplesOpen && <OutputExample evidence={previous} />}</td>
+          <td className="bg-panel/30 px-2 py-2">{examplesOpen && <OutputExample evidence={current} pending={pending} />}</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>;
 }
 
-function OutputExamples({ label, evidence, pending = false }: { label: string; evidence: Evidence; pending?: boolean }) {
-  return <div className="mt-2 min-w-0"><div className="font-mono text-dim">{label}</div>
-    {evidence.examples?.length ? evidence.examples.slice(0, 1).map((sample, i) => <pre key={i} className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words">{sample.beginning}{"\n…\n"}{sample.ending}</pre>)
-      : <p className="mt-2 text-dim">{pending ? "Waiting for output examples." : "No output examples available."}</p>}
-  </div>;
+function OutputExample({ evidence, pending = false }: { evidence: Evidence; pending?: boolean }) {
+  const sample = evidence.examples?.[0];
+  return sample?.text != null
+    ? <div tabIndex={0} aria-label="Full model output" className="max-h-56 overflow-y-auto whitespace-pre-wrap break-words text-xs leading-relaxed">{sample.text}</div>
+    : <p className="text-xs leading-relaxed text-dim">{pending ? "Waiting for output examples." : sample ? "Full output unavailable for this saved example." : "No output examples available."}</p>;
 }

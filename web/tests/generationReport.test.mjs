@@ -8,7 +8,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { transformWithEsbuild } from 'vite';
 const require = createRequire(import.meta.url);
 const source = readFileSync(new URL('../src/components/GenerationReport.tsx', import.meta.url), 'utf8');
-const { code } = await transformWithEsbuild(source, 'GenerationReport.tsx', {
+const { code } = await transformWithEsbuild(source.replace('from "react"', `from ${JSON.stringify(pathToFileURL(require.resolve('react')).href)}`), 'GenerationReport.tsx', {
   loader: 'tsx', jsx: 'transform', jsxFactory: 'React.createElement', jsxFragment: 'React.Fragment',
 });
 const moduleSource = `import React from ${JSON.stringify(pathToFileURL(require.resolve('react')).href)};\n${code}`;
@@ -25,17 +25,18 @@ test('each dataset has status and independently scoped examples, including pendi
   }}));
   assert.doesNotMatch(html, /aime|Skipped|old example/);
   assert.match(html, /olympiad · Running/);
-  assert.match(html, /Waiting for output examples/);
+  assert.match(html, /Pending/);
+  assert.match(html, /aria-expanded="false"/);
   assert.equal((html.match(/Output examples<\/span>/g) || []).length, 1);
 });
 
- test('completed examples render and validation notice is absent', () => {
+ test('completed examples stay hidden until expanded and validation notice is absent', () => {
   const html = renderToStaticMarkup(React.createElement(GenerationReport, { report: {
     lane: 'optimization', benchmarks: {CaseHOLD: {status: 'completed', evidence_scope: 'current',
       examples: [{beginning: 'response start', ending: 'response end'}]}}
   }}));
-  assert.match(html, /response start/);
-  assert.match(html, /response end/);
+  assert.doesNotMatch(html, /response start/);
+  assert.doesNotMatch(html, /response end/);
   assert.doesNotMatch(html, /available to Orchestrator/);
  });
  test('entirely skipped reports render nothing', () => {
@@ -52,17 +53,19 @@ test('comparison keeps previous and current metrics and samples separate', () =>
       current: {max_new_tokens: 8192, fraction: .056,
       repetition: {repetitive_fraction_of_truncated: .75}, examples: [{beginning: 'after', ending: 'new'}]}}
   }}}));
-  for (const value of ['4,096', '8,192', '12.2%', '5.6%', '90.9%', '75.0%', 'Output examples', '>Previous</div>', '>Current</div>', 'before', 'after'])
+  for (const value of ['4,096', '8,192', '12.2%', '5.6%', '90.9%', '75.0%', 'Output examples', '>Previous</th>', '>Current</th>'])
     assert.ok(html.includes(value), value);
 });
 
- test('datasets are numbered, collapsed by default and share an output examples heading', () => {
+ test('datasets are numbered and expanded by default while output examples remain collapsed', () => {
   const html = renderToStaticMarkup(React.createElement(GenerationReport, { expanded: true, report: {benchmarks: {
     CaseHOLD: {status: 'completed', previous: {fraction: .2}, current: {fraction: 0}},
     Law: {status: 'running'},
   }}}));
   assert.match(html, /1\. CaseHOLD/); assert.match(html, /2\. Law/);
-  assert.doesNotMatch(html, /<details[^>]* open|Previous measurement|Repetition is measured/);
+  assert.doesNotMatch(html, /Previous measurement|Repetition is measured/);
+  assert.equal((html.match(/<details[^>]* open=""/g) || []).length, 2);
+  assert.equal((html.match(/aria-expanded="false"/g) || []).length, 2);
   assert.equal((html.match(/Output examples/g)||[]).length, 2);
   assert.match(html, /0.0%/);
  });
