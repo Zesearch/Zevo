@@ -23,10 +23,10 @@ test('each dataset has status and independently scoped examples, including pendi
       olympiad: {status: 'running', planned_max_new_tokens: 4096, evidence_scope: 'previous'},
     },
   }}));
-  assert.doesNotMatch(html, /aime|Remeasurement skipped|old example/);
-  assert.match(html, /olympiad · Remeasurement in progress/);
+  assert.doesNotMatch(html, /aime|Skipped|old example/);
+  assert.match(html, /olympiad · Running/);
   assert.match(html, /Waiting for output examples/);
-  assert.equal((html.match(/Output examples<\/summary>/g) || []).length, 1);
+  assert.equal((html.match(/Output examples<\/span>/g) || []).length, 1);
 });
 
  test('completed examples render and validation notice is absent', () => {
