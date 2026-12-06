@@ -2,6 +2,7 @@
  * Shared per-event renderer used by LiveTranscript (per-heartbeat feed) and
  * the run Timeline's StageDetail. Rendered as tight, mono "oscilloscope" rows.
  */
+import { useState } from "react";
 import { Link } from "react-router-dom";
 import { scrubText } from "../lib/format";
 import { statusLabelFor, waitingDetailFor } from "./StatusBadge";
@@ -108,14 +109,10 @@ function stripProgressNoise(s: unknown): string {
 }
 
 function ToolResult({ ev }: { ev: TranscriptEvent }) {
-  // output/stdout can be a string (bash) OR an object (read/write tools) — only
-  // treat strings as raw text; otherwise fall back to a JSON dump below.
-  const rawVal = ev.payload.output ?? ev.payload.stdout;
-  const raw = typeof rawVal === "string" ? rawVal : "";
-  const out = scrubText(raw ? stripProgressNoise(raw) : JSON.stringify(ev.payload, null, 2));
+  const [open, setOpen] = useState(false);
   const exitCode = ev.payload.exit_code;
   return (
-    <details className="rounded-md border border-hair bg-raised/40 p-2">
+    <details open={open} onToggle={event => setOpen(event.currentTarget.open)} className="rounded-md border border-hair bg-raised/40 p-2">
       <summary className="cursor-pointer font-mono text-[13px] uppercase tracking-[0.18em] text-dim">
         ↳ tool result
         {typeof exitCode === "number" && (
@@ -130,12 +127,18 @@ function ToolResult({ ev }: { ev: TranscriptEvent }) {
           </span>
         )}
       </summary>
-      <pre className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-words font-mono text-[15px] text-slate-300">
-        {out.slice(0, 4000)}
-        {out.length > 4000 && "\n...(truncated)"}
-      </pre>
+      {open && <ToolResultBody ev={ev} />}
     </details>
   );
+}
+
+function ToolResultBody({ ev }: { ev: TranscriptEvent }) {
+  const rawVal = ev.payload.output ?? ev.payload.stdout;
+  const raw = typeof rawVal === "string" ? rawVal : "";
+  const out = scrubText(raw ? stripProgressNoise(raw) : JSON.stringify(ev.payload, null, 2));
+  return <pre className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-words font-mono text-[15px] text-slate-300">
+    {out.slice(0, 4000)}{out.length > 4000 && "\n...(truncated)"}
+  </pre>;
 }
 
 function Phase({ ev }: { ev: TranscriptEvent }) {
@@ -319,14 +322,15 @@ function Raw({ ev }: { ev: TranscriptEvent }) {
 }
 
 function CodexEvent({ ev }: { ev: TranscriptEvent }) {
+  const [open, setOpen] = useState(false);
   return (
-    <details className="rounded-md border border-hair bg-raised/40 p-2">
+    <details open={open} onToggle={event => setOpen(event.currentTarget.open)} className="rounded-md border border-hair bg-raised/40 p-2">
       <summary className="cursor-pointer font-mono text-[13px] uppercase tracking-[0.18em] text-dim">
         ⓘ {ev.type}
       </summary>
-      <pre className="mt-2 max-h-60 overflow-auto whitespace-pre-wrap break-words font-mono text-[15px] text-dim">
+      {open && <pre className="mt-2 max-h-60 overflow-auto whitespace-pre-wrap break-words font-mono text-[15px] text-dim">
         {scrubText(JSON.stringify(ev.payload, null, 2))}
-      </pre>
+      </pre>}
     </details>
   );
 }

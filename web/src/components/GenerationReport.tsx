@@ -35,11 +35,11 @@ export function GenerationReport({ report, expanded = false }: { report?: Record
   if (!visible.length) return null;
   const content = <>
     {report.lane === "held_out_test" && <p className="mt-2 text-dim">Held-out report · excluded from training decisions</p>}
-    {visible.map(([name, item]) => <div key={name} className="mt-3">
-      <div className="font-mono">{name}{item.status ? ` · ${statuses[item.status] || item.status}` : " · Previous measurement"}</div>
+    {visible.map(([name, item], index) => <details key={name} className="mt-3 rounded border border-sky-500/15 p-3">
+      <summary className="cursor-pointer font-mono">{index + 1}. {name}{item.status ? ` · ${statuses[item.status] || item.status}` : ""}</summary>
       {(item.reason || retained[name]) && <div className="text-sky-300">{reasons[item.reason || retained[name]] || (item.reason || retained[name]).replaceAll("_", " ")}</div>}
       <MeasurementComparison item={item} />
-    </div>)}
+    </details>)}
   </>;
   return expanded ? content : <details className="my-3 rounded-bezel border border-sky-500/20 p-3 text-xs text-slate-300">
     <summary className="cursor-pointer text-sky-300">Generation diagnostics</summary>
@@ -73,15 +73,23 @@ function MeasurementComparison({ item }: { item: Evidence }) {
         </tr>)}</tbody>
       </table>
     </div>
-    <p className="mt-1 text-dim">Repetition is measured among truncated responses only.</p>
-    <OutputExamples label="Previous" evidence={previous} />
-    <OutputExamples label="Current" evidence={current} pending={pending} />
+    <details className="group/examples mt-3 border-t border-sky-500/15 pt-2">
+      <summary className="flex cursor-pointer list-none items-center gap-2 font-mono text-dim [&::-webkit-details-marker]:hidden">
+        <span aria-hidden="true" className="inline-block w-3 text-center group-open/examples:hidden">+</span>
+        <span aria-hidden="true" className="hidden w-3 text-center group-open/examples:inline-block">−</span>
+        Output examples
+      </summary>
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <OutputExamples label="Previous" evidence={previous} />
+        <OutputExamples label="Current" evidence={current} pending={pending} />
+      </div>
+    </details>
   </>;
 }
 
 function OutputExamples({ label, evidence, pending = false }: { label: string; evidence: Evidence; pending?: boolean }) {
-  return <details className="mt-2"><summary className="cursor-pointer">{label} output examples</summary>
+  return <div className="mt-2 min-w-0"><div className="font-mono text-dim">{label}</div>
     {evidence.examples?.length ? evidence.examples.map((sample, i) => <pre key={i} className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words">{sample.beginning}{"\n…\n"}{sample.ending}</pre>)
       : <p className="mt-2 text-dim">{pending ? "Waiting for output examples." : "No output examples available."}</p>}
-  </details>;
+  </div>;
 }
