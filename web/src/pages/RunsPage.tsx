@@ -398,7 +398,7 @@ export function RunsPage() {
       </div>
 
       {loadError && <div role="alert" className="mb-4 rounded border border-coral-500/40 p-3 text-coral-300">Could not refresh runs. {data ? "Showing the last loaded results." : "Your run history is unavailable."} <button className="btn ml-2" onClick={() => void mutate()}>Retry</button></div>}
-      <div className="h-6 text-xs text-dim" role="status">{((isValidating && data) || query !== search) ? "Updating runs… Showing the previous results until ready." : ""}</div>
+      <div className="h-6" aria-hidden="true" />
       <div ref={setListEl} aria-busy={isLoading || isValidating}>
       {!pageSize || correctingPage || (isLoading && (!data || runs.length === 0)) ? <Bezel className="p-12">Loading runs…</Bezel> : loadError && !data ? null : runs.length === 0 && total === 0 ? (
         <Bezel className="p-12 text-center">

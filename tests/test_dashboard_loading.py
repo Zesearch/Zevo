@@ -238,3 +238,25 @@ def test_heartbeat_list_can_skip_filesystem_stats(monkeypatch):
         patch.setattr(Path, 'stat', no_stat)
         result = _dto(row, include_stdout_size=False)
     assert result.id == 'h'
+
+
+@pytest.mark.asyncio
+async def test_timeline_ticket_retains_progress_and_omits_full_detail_collections(client):
+    full = (await client.get('/tickets/infer-001?include_generation_report=false')).json()
+    lean = (await client.get('/tickets/infer-001?view=timeline')).json()
+    for key in ('messages', 'notices', 'results', 'work_products', 'resolved_configs'):
+        full[key] = {} if key == 'resolved_configs' else []
+    assert lean == full
+    assert (await client.get('/tickets/private-eval?view=timeline')).status_code == 404
+
+
+def test_postgres_timeline_projection_excludes_samples_and_large_run_columns():
+    from sqlalchemy import select
+    from sqlalchemy.dialects import postgresql
+    from zevo.api.ticket_projection import timeline_columns
+    for agent in ('train', 'inference', 'evaluation', 'orchestrator'):
+        sql = str(select(*timeline_columns('postgresql', agent)).compile(
+            dialect=postgresql.dialect(), compile_kwargs={'literal_binds': True}))
+        assert 'input_snapshot' not in sql and 'runs.history' not in sql
+        assert 'measurement_evidence' not in sql and 'examples' not in sql
+        assert 'evaluation_script' not in sql

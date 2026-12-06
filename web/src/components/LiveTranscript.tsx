@@ -1,16 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { TranscriptEventRow, type TranscriptEvent } from "./TranscriptEventRow";
 import { fmtCost, fmtTokens } from "../lib/format";
+import { createTranscriptPager } from "../lib/transcriptPager";
 import { api } from "../lib/api";
 import type { HeartbeatDTO } from "../lib/api";
 
 export type EventEnvelope = TranscriptEvent & { seq: number };
 
-
-function buildWsUrl(path: string): string {
-  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  return `${proto}//${window.location.host}${path}`;
-}
 
 export function LiveTranscript({
   heartbeatId,
@@ -22,7 +18,7 @@ export function LiveTranscript({
 }: {
   heartbeatId: string;
   className?: string;
-  /** Called with the cleaned, ordered feed whenever it changes. */
+  /** Called with the loaded, cleaned, ordered feed whenever it changes. */
   onEvents?: (events: EventEnvelope[]) => void;
   height?: string;
   /** Scroll to the first event at or after this timestamp and flash it. The
@@ -35,6 +31,9 @@ export function LiveTranscript({
   seekNonce?: number;
 }) {
   const [events, setEvents] = useState<EventEnvelope[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [hasMore, setHasMore] = useState(true);
+  const loadNext = useRef<() => Promise<void>>(async () => {});
   const [meta, setMeta] = useState<HeartbeatDTO | null>(null);
   const [error, setError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -60,11 +59,9 @@ export function LiveTranscript({
   // Fetch metadata for the header (live status, driver/model). The refresh
   // stops itself once the heartbeat is finished — the row is immutable from
   // then on, and so is the transcript, so nothing here should keep polling.
-  const liveRef = useRef<boolean | null>(null);
   useEffect(() => {
     if (!heartbeatId) return;
     let stopped = false;
-    liveRef.current = null;
     let loading = false;
     const interval = setInterval(() => void once(), 5000);
     async function once() {
@@ -74,7 +71,6 @@ export function LiveTranscript({
         const j = await api<HeartbeatDTO>(`/heartbeats/${encodeURIComponent(heartbeatId)}`);
         if (stopped) return;
         setMeta(j);
-        liveRef.current = j.is_live;
         if (!j.is_live) clearInterval(interval);
       } catch (e) {
         if (!stopped) setError(String(e));
@@ -89,92 +85,32 @@ export function LiveTranscript({
     };
   }, [heartbeatId]);
 
-  // Open WebSocket. Falls back to polling /events if WS fails.
+  // Historical events load only on demand. Once caught up, poll for live
+  // additions without reopening a socket that replays the entire backlog.
   useEffect(() => {
+    setLoading(true); setHasMore(true);
     if (!heartbeatId) return;
-    let cancelled = false;
-    let ws: WebSocket | null = null;
-    let pollTimer: ReturnType<typeof setTimeout> | null = null;
-    let lastSeq = 0;
-
-    const startPollingFallback = () => {
-      if (pollTimer) return;
-      // One request at a time, including when a slow response exceeds the
-      // refresh interval. Drain historical pages before waiting for live data.
-      const poll = async () => {
-        if (cancelled) return;
-        let delay = 1500;
-        try {
-          const rows = await api<EventEnvelope[]>(
-            `/heartbeats/${encodeURIComponent(heartbeatId)}/events?since_seq=${lastSeq}&limit=500`,
-          );
-          if (cancelled) return;
-          const fresh = rows.filter((row) => row.seq > lastSeq);
-          if (fresh.length) {
-            setEvents((prev) => [...prev, ...fresh]);
-            lastSeq = fresh[fresh.length - 1].seq;
-          }
-          if (rows.length === 500) delay = 0;
-          else if (liveRef.current === false) {
-            pollTimer = null;
-            return;
-          }
-        } catch {
-          /* retry without overlapping the previous request */
-        }
-        if (!cancelled) pollTimer = setTimeout(poll, delay);
-      };
-      pollTimer = setTimeout(poll, 0);
-    };
-
-    // Coalesce streamed backlog frames rather than rerendering the entire
-    // transcript and its parent timeline once per historical event.
-    let pending: EventEnvelope[] = [];
-    let flushTimer: ReturnType<typeof setTimeout> | null = null;
-    const flush = () => {
-      flushTimer = null;
-      const batch = pending;
-      pending = [];
-      if (!cancelled && batch.length) setEvents((prev) => [...prev, ...batch]);
-    };
-
-    try {
-      ws = new WebSocket(buildWsUrl(`/api/ws/heartbeats/${encodeURIComponent(heartbeatId)}`));
-      ws.onmessage = (msg) => {
-        if (cancelled) return;
-        try {
-          const ev: EventEnvelope = JSON.parse(msg.data);
-          if (!Number.isFinite(ev.seq) || ev.seq <= lastSeq) return;
-          pending.push(ev);
-          lastSeq = ev.seq;
-          if (!flushTimer) flushTimer = setTimeout(flush, 50);
-        } catch {
-          /* ignore */
-        }
-      };
-      ws.onerror = () => {
-        if (cancelled) return;
-        flush();
-        startPollingFallback();
-      };
-      ws.onclose = () => {
-        if (cancelled) return;
-        // If heartbeat is still live (no finished event), fall back to polling.
-        flush();
-        startPollingFallback();
-      };
-    } catch (e) {
-      setError(String(e));
-      startPollingFallback();
-    }
-
-    return () => {
-      cancelled = true;
-      if (ws) try { ws.close(); } catch { /* */ }
-      if (pollTimer) clearTimeout(pollTimer);
-      if (flushTimer) clearTimeout(flushTimer);
-    };
+    const pager = createTranscriptPager<EventEnvelope>(
+      (cursor, limit, signal) => api(`/heartbeats/${encodeURIComponent(heartbeatId)}/events?since_seq=${cursor}&limit=${limit}`, { signal }),
+      state => { setEvents(state.events); setLoading(state.loading); setHasMore(state.hasMore); setError(state.error); },
+    );
+    loadNext.current = pager.next;
+    void pager.next();
+    return () => { pager.dispose(); loadNext.current = async () => {}; };
   }, [heartbeatId]);
+
+  useEffect(() => {
+    if (!heartbeatId || hasMore || meta?.is_live !== true) return;
+    const timer = setInterval(() => void loadNext.current(), 1500);
+    return () => clearInterval(timer);
+  }, [heartbeatId, hasMore, meta?.is_live]);
+
+  // Continue through marker-only pages, or fill a viewport too short to scroll.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el && !loading && !error && hasMore && el.scrollHeight <= el.clientHeight)
+      void loadNext.current();
+  }, [events.length, loading, hasMore, error]);
 
   // Sticky-tail auto-scroll.
   useEffect(() => {
@@ -206,7 +142,10 @@ export function LiveTranscript({
     const row = el.querySelector<HTMLElement>(`[data-ts="${CSS.escape(wantTs)}"]`)
       ?? [...el.querySelectorAll<HTMLElement>("[data-ts]")].find(
         (n) => (n.dataset.ts ?? "") >= wantTs);
-    if (!row) return;
+    if (!row) {
+      if (hasMore && !loading && !error) void loadNext.current();
+      return;
+    }
     seekDoneRef.current = token;
     wasAtBottomRef.current = false;
     // NEVER measure a sticky element's own position. While a section heading is
@@ -241,7 +180,7 @@ export function LiveTranscript({
       if (litRef.current === row) litRef.current = null;
     }, 1600);
     return () => clearTimeout(id);
-  }, [wantTs, wantN, events.length]);
+  }, [wantTs, wantN, events.length, hasMore, loading, error]);
 
   // A different activation replaces every row, so drop the stale reference.
   useEffect(() => {
@@ -252,11 +191,11 @@ export function LiveTranscript({
   const onScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
-    wasAtBottomRef.current =
-      Math.abs(el.scrollHeight - el.scrollTop - el.clientHeight) < 16;
+    wasAtBottomRef.current = !hasMore && Math.abs(el.scrollHeight - el.scrollTop - el.clientHeight) < 16;
+    if (hasMore && el.scrollHeight - el.scrollTop - el.clientHeight < 200) void loadNext.current();
   };
 
-  // Dedup by seq (WS + REST fallback can both deliver the same event).
+  // Keep the displayed feed ordered and omit redundant telemetry markers.
   const sorted = useMemo(() => {
     const seen = new Set<number>();
     const out: EventEnvelope[] = [];
@@ -336,7 +275,7 @@ export function LiveTranscript({
       </div>
       {error && (
         <div className="border-b border-coral-500/20 bg-coral-500/10 px-3 py-2 text-xs text-coral-300">
-          {error}
+          {error} <button className="underline" onClick={() => void loadNext.current()}>Retry</button>
         </div>
       )}
       <div
@@ -346,7 +285,7 @@ export function LiveTranscript({
       >
         {sorted.length === 0 ? (
           <div className="px-3 py-6 text-center font-mono text-xs text-dim">
-            {meta?.is_live ? "(waiting for first event)" : "(no events captured)"}
+            {loading && hasMore ? "Loading activity…" : meta?.is_live ? "(waiting for first event)" : "(no events captured)"}
           </div>
         ) : (
           sorted.map((ev) => (
@@ -355,6 +294,9 @@ export function LiveTranscript({
             </div>
           ))
         )}
+        {sorted.length > 0 && hasMore && <div className="px-3 py-3 text-center text-xs text-dim">
+          {loading ? "Loading activity…" : <button onClick={() => void loadNext.current()} className="underline">Load more activity</button>}
+        </div>}
       </div>
     </div>
   );

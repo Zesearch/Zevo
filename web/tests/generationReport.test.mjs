@@ -26,7 +26,7 @@ test('each dataset has status and independently scoped examples, including pendi
   assert.doesNotMatch(html, /aime|Remeasurement skipped|old example/);
   assert.match(html, /olympiad · Remeasurement in progress/);
   assert.match(html, /Waiting for output examples/);
-  assert.equal((html.match(/<summary class="cursor-pointer">(?:Previous|Current) output examples/g) || []).length, 2);
+  assert.equal((html.match(/Output examples<\/summary>/g) || []).length, 1);
 });
 
  test('completed examples render and validation notice is absent', () => {
@@ -52,6 +52,17 @@ test('comparison keeps previous and current metrics and samples separate', () =>
       current: {max_new_tokens: 8192, fraction: .056,
       repetition: {repetitive_fraction_of_truncated: .75}, examples: [{beginning: 'after', ending: 'new'}]}}
   }}}));
-  for (const value of ['4,096', '8,192', '12.2%', '5.6%', '90.9%', '75.0%', 'Previous output examples', 'Current output examples', 'before', 'after'])
+  for (const value of ['4,096', '8,192', '12.2%', '5.6%', '90.9%', '75.0%', 'Output examples', '>Previous</div>', '>Current</div>', 'before', 'after'])
     assert.ok(html.includes(value), value);
 });
+
+ test('datasets are numbered, collapsed by default and share an output examples heading', () => {
+  const html = renderToStaticMarkup(React.createElement(GenerationReport, { expanded: true, report: {benchmarks: {
+    CaseHOLD: {status: 'completed', previous: {fraction: .2}, current: {fraction: 0}},
+    Law: {status: 'running'},
+  }}}));
+  assert.match(html, /1\. CaseHOLD/); assert.match(html, /2\. Law/);
+  assert.doesNotMatch(html, /<details[^>]* open|Previous measurement|Repetition is measured/);
+  assert.equal((html.match(/Output examples/g)||[]).length, 2);
+  assert.match(html, /0.0%/);
+ });

@@ -1483,7 +1483,7 @@ async def get_ticket(
     request: Request,
     db: AsyncSession = Depends(get_db),
     include_generation_report: bool = True,
-    view: Literal["full", "generation_report"] = "full",
+    view: Literal["full", "generation_report", "timeline"] = "full",
     revision: str | None = None,
 ) -> TicketDetail:
     t = (await db.execute(select(Ticket).where(Ticket.id == ticket_id))).scalar_one_or_none()
@@ -1514,20 +1514,20 @@ async def get_ticket(
         await db.execute(
             select(TicketMessage).where(TicketMessage.ticket_id == ticket_id).order_by(TicketMessage.created_at)
         )
-    ).scalars().all()
+    ).scalars().all() if view != "timeline" else []
     notices = (
         await db.execute(
             select(TicketNotice).where(TicketNotice.ticket_id == ticket_id).order_by(TicketNotice.created_at)
         )
-    ).scalars().all()
+    ).scalars().all() if view != "timeline" else []
     results = (
         await db.execute(
             select(HeartbeatResult).where(HeartbeatResult.ticket_id == ticket_id).order_by(HeartbeatResult.created_at)
         )
-    ).scalars().all()
+    ).scalars().all() if view != "timeline" else []
     wps = (
         await db.execute(select(WorkProduct).where(WorkProduct.ticket_id == ticket_id))
-    ).scalars().all()
+    ).scalars().all() if view != "timeline" else []
     events = (
         await db.execute(
             select(ExecutionEvent).where(ExecutionEvent.ticket_id == ticket_id).order_by(ExecutionEvent.ts)
@@ -1537,18 +1537,22 @@ async def get_ticket(
         await db.execute(
             select(HeartbeatRun).where(HeartbeatRun.ticket_id == ticket_id).order_by(HeartbeatRun.started_at)
         )
-    ).scalars().all()
+    ).scalars().all() if view != "timeline" else []
     registered = (await db.execute(select(WorkloadExecution).where(
         WorkloadExecution.ticket_id == ticket_id,
     ).order_by(WorkloadExecution.created_at))).scalars().all()
     registrations = {item.id: item for item in registered}
     from zevo.engine.run.adaptive_training import validation_summary, checkpoint_orchestration_history
-    owning_run = await db.get(Run, t.run_id) if t.run_id else None
+    if view == "timeline":
+        from zevo.api.ticket_projection import timeline_run
+        owning_run = await timeline_run(db, t)
+    else:
+        owning_run = await db.get(Run, t.run_id) if t.run_id else None
     mid_training = validation_summary(t, (owning_run.lifecycle or {}) if owning_run else {}, events)
     from zevo.engine.run.remeasurement import progress_attempts, is_replay
     attempts = progress_attempts(owning_run, t.id) if owning_run else []
     from zevo.engine.run.remeasurement import generation_report_for_ticket, has_generation_report
-    report = generation_report_for_ticket(owning_run, t) if owning_run and include_generation_report else {}
+    report = generation_report_for_ticket(owning_run, t) if owning_run and include_generation_report and view != "timeline" else {}
     base = _to_dto(t)
     return TicketDetail(
         remeasurement=is_replay(owning_run, t) if owning_run else False,

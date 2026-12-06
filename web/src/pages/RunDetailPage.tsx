@@ -821,9 +821,9 @@ function StageDetail({ ticketId, heartbeatId, midTrainingTicketId, checkpointTic
   applying?: boolean;
 }) {
   const { data: midTrainingTicket } = useSWR<TicketDetail>(
-    midTrainingTicketId ? `/api/tickets/${midTrainingTicketId}` : null, { refreshInterval: ticketRefreshInterval });
+    midTrainingTicketId ? `/api/tickets/${midTrainingTicketId}?view=timeline` : null, { refreshInterval: ticketRefreshInterval });
   const { data: t } = useSWR<TicketDetail>(
-    ticketId ? `/api/tickets/${encodeURIComponent(ticketId)}?include_generation_report=false` : null, {
+    ticketId ? `/api/tickets/${encodeURIComponent(ticketId)}?view=timeline` : null, {
     refreshInterval: (latest) =>
       ticketRefreshInterval(latest),
   });
