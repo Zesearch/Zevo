@@ -3129,6 +3129,9 @@ class RunRequestDTO(BaseModel):
     # Each file, classified the same way the Tasks list classifies a task's
     # data: registered / huggingface / path / none.
     files: list[dict]
+    validation_sets: list[dict] = Field(default_factory=list)
+    test_sets: list[dict] = Field(default_factory=list)
+    test_inputs_restricted: bool = False
     # Which driver/model each role actually ran on, read back from the
     # heartbeats. Config is per-agent and editable between runs, so the only
     # honest answer for THIS run is what its own heartbeats recorded.
@@ -3226,43 +3229,16 @@ async def get_run_request(
     )
     holdout = dict(run.holdout or {}) if reveal_holdout else {}
 
-    def _from(key: str) -> dict:
-        lane = "validation" if key.startswith("validation_") else "test"
-        members = source_snapshot.get(f"{lane}_sets") or []
-        source_key = {
-            f"{lane}_set": "test_set",
-            f"{lane}_sample_submission": "sample_submission",
-            f"{lane}_evaluation_script": "evaluation_script",
-        }.get(key, "")
-        original = (
-            str((members[0] or {}).get(source_key) or "")
-            if source_key and members and isinstance(members[0], dict) else ""
-        )
-        return data_source(str(original or req.get(key) or holdout.get(key) or ""))
-
-    # The questions-only copies are not inputs any more — the data agent derives
-    # them from these fields, so the fields are what there is to show.
-    def _fields(key: str) -> dict:
-        cols = list(req.get(key) or holdout.get(key) or [])
-        return {"kind": "columns" if cols else "none", "name": ", ".join(cols),
-                "detail": ", ".join(cols), "remote": False, "url": ""}
-
-    # Training data, then each lane's independent metric/data binding.
+    from zevo.api.run_inputs import input_suites
+    suites = input_suites(req, source_snapshot, holdout,
+                          reveal_holdout=reveal_holdout, classify=data_source)
     files = [{"role": "training data", **_training_data()}]
-    for lane, keys in (
-        ("validation", ("validation_set", "validation_answer_fields",
-                        "validation_sample_submission",
-                        "validation_evaluation_script")),
-        ("test", ("test_set", "test_answer_fields", "test_sample_submission",
-                  "test_evaluation_script")),
-    ):
-        set_key, fields_key, submission_key, evaluator_key = keys
-        files += [
-            {"role": f"{lane} set", **_from(set_key)},
-            {"role": f"{lane} answer fields", **_fields(fields_key)},
-            {"role": f"{lane} sample submission", **_from(submission_key)},
-            {"role": f"{lane} evaluation script", **_from(evaluator_key)},
-        ]
+    # Keep legacy first-member fields for older clients, respecting the same visibility gate.
+    for lane in ("validation", "test"):
+        if suites[lane]:
+            for binding in suites[lane][0]["files"]:
+                role = "set" if binding["role"] == "dataset" else binding["role"]
+                files.append({**binding, "role": f"{lane} {role}"})
     predefined = (await db.get(Task, run.task_name)) is not None if run.task_name else False
 
     return RunRequestDTO(
@@ -3292,6 +3268,9 @@ async def get_run_request(
         adaptive_mid_training_evaluation=bool((run.lifecycle or {}).get("adaptive_mid_training_evaluation")),
         model_save_policy=(run.lifecycle or {}).get("model_save_policy"),
         files=files,
+        validation_sets=suites["validation"],
+        test_sets=suites["test"],
+        test_inputs_restricted=not reveal_holdout,
         agents=await _agent_config_of_run(db, run_id),
     )
 

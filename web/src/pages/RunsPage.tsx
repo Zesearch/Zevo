@@ -1,19 +1,17 @@
-import { agentExecutionLabel, gpuAllocationLabel } from "../lib/runSummary";
 import { Fragment, useEffect, useState } from "react";
 import useSWR from "swr";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { ArrowDown, ArrowUp, ChevronsUpDown, Rocket, Search, Trash2, X } from "lucide-react";
 import { api } from "../lib/api";
-import type { GenerationBackend, GpuProvider, RunSummary } from "../lib/api";
+import type { RunSummary } from "../lib/api";
 import { StatusBadge } from "../components/StatusBadge";
 import { RunGroupFilter } from "../components/RunGroupFilter";
-import { fmtScore, fmtMetric, fmtCost, fmtDate, fmtDuration, shortModel } from "../lib/format";
+import { fmtScore, fmtCost, fmtDate, fmtDuration } from "../lib/format";
 import { fireCommand } from "../lib/commands";
 import { toast } from "../lib/toast";
-import { Modal } from "../components/Modal";
 import { useRowsPerPage } from "../lib/useRowsPerPage";
 import { PAGE_SIZES, Pager } from "../components/zevo/Pager";
-import { FileSetView } from "../components/FileSetView";
+import { TaskDetailsModal } from "../components/TaskDetailsModal";
 import { Bezel, PageHead } from "../components/zevo/primitives";
 
 // A run row is one Bezel plus the gap to the next; measured, not guessed.
@@ -81,65 +79,6 @@ function fmtRunDuration(r: RunSummary): string {
 // loading every run to sort a page of 25.
 /** What a run was actually given — recorded when it was created, so it is not
  *  the same as what the task says today. */
-type RunRequest = {
-  task_name: string;
-  task_predefined: boolean;
-  task_objective: string;
-  base_model: string;
-  training_method: string;
-  method_config: Record<string, unknown>;
-  iteration_budget: number;
-  stop_threshold: number | null;
-  metric: string;
-  metric_direction: "max" | "min";
-  validation_metric: string;
-  validation_metric_direction: "max" | "min";
-  max_cost_usd: number;
-  max_runtime_hours: number;
-  max_queue_wait_hours: number;
-  gpu_allocation_mode: string;
-  model_save_policy?: import("../components/ModelSaveFields").ModelSavePolicy | null;
-  gpu_provider: GpuProvider;
-  num_gpus: number;
-  adaptive_mid_training_evaluation?: boolean;
-  generation_backend: GenerationBackend;
-  files: {
-    role: string;
-    kind: "registered" | "huggingface" | "uploaded" | "query" | "path" | "none";
-    name: string;
-    detail: string;
-    remote: boolean;   // fetched at run time, not stored on disk
-    url: string;       // where it lives on the web; only set when remote
-  }[];
-  // What each role actually ran on, read back from this run's heartbeats.
-  agents: {
-    agent_id: string;
-    heartbeats: number;
-    variants: { driver: string; model: string; heartbeats: number }[];
-  }[];
-};
-
-/** Where a file came from — every kind says something, because "no tag" reads
- *  as "unknown" rather than as "a path the user typed". */
-const SOURCE_TAG: Record<string, { label: string; cls: string }> = {
-  registered: { label: "in files", cls: "border-phosphor-500/40 bg-phosphor-500/10 text-phosphor-300" },
-  huggingface: { label: "hf", cls: "border-hair text-slate-400" },
-  uploaded: { label: "uploaded", cls: "border-skyx-500/40 bg-skyx-500/10 text-skyx-300" },
-  // Described rather than pointed at: the data agent goes and gets it.
-  query: { label: "to acquire", cls: "border-brass-500/40 bg-brass-500/10 text-brass-300" },
-  path: { label: "path", cls: "border-hair text-slate-500" },
-};
-
-function SourceTag({ kind }: { kind: RunRequest["files"][number]["kind"] }) {
-  const t = SOURCE_TAG[kind];
-  if (!t) return null;
-  return (
-    <span className={`shrink-0 rounded border px-1.5 py-px font-mono text-[0.58rem] uppercase tracking-[0.1em] ${t.cls}`}>
-      {t.label}
-    </span>
-  );
-}
-
 /** The legend, and which of the columns can be ordered by. */
 const COLUMNS: { label: string; sort?: string }[] = [
   // The run's own name, with its id beneath — two runs of one task are told
@@ -217,12 +156,6 @@ export function RunsPage() {
   // keeps task_name as plain text, and the task may have been edited or deleted
   // since — what ran is what the popup has to show.
   const [taskPeek, setTaskPeek] = useState<{ id: string; name: string } | null>(null);
-  // One of that task's input files, opened on top of it. Closing this drops
-  // you back on the task popup you opened it from.
-  const [filePeek, setFilePeek] = useState<{ name: string; file: string } | null>(null);
-  const { data: peeked } = useSWR<RunRequest>(
-    taskPeek ? `/api/runs/${taskPeek.id}/request` : null,
-  );
 
   const { data, mutate, error: loadError, isLoading, isValidating } = useSWR(
     pageSize > 0 ? `/api/runs?compact=true&limit=${pageSize}&offset=${page * pageSize}`
@@ -522,204 +455,7 @@ export function RunsPage() {
           was fed. */}
       </div>
 
-      <Modal
-        open={!!taskPeek}
-        title={taskPeek?.name ?? ""}
-        // Wide enough that the long input roles stay on one line, no wider:
-        // at 4xl the objective ran a third of a dialog past where the two
-        // blocks under it ended, and read as a different column of text.
-        width="max-w-3xl"
-        onClose={() => setTaskPeek(null)}
-        badge={
-          !peeked ? null : peeked.task_predefined ? (
-            <span className="flex items-center gap-2">
-              <span className="rounded border border-phosphor-500/40 bg-phosphor-500/10 px-2 py-0.5 font-mono text-2xs text-phosphor-300">
-                pre-defined task
-              </span>
-              <Link
-                to={`/tasks?q=${encodeURIComponent(peeked.task_name)}`}
-                className="font-mono text-2xs text-brass-300 hover:underline"
-              >
-                open in Tasks
-              </Link>
-            </span>
-          ) : (
-            <span className="rounded border border-hair px-2 py-0.5 font-mono text-2xs text-slate-500">
-              not pre-defined
-            </span>
-          )
-        }
-      >
-        {!peeked ? (
-          <p className="text-sm text-slate-500">loading…</p>
-        ) : (
-          <div className="space-y-4">
-            {peeked.task_objective && (
-              <div>
-                <div className="font-mono text-2xs uppercase tracking-[0.16em] text-ink">Objective</div>
-                <p className="mt-1.5 text-sm leading-relaxed text-slate-300">{peeked.task_objective}</p>
-              </div>
-            )}
-
-            <div className="border-t border-hair pt-4">
-              <div className="font-mono text-2xs uppercase tracking-[0.16em] text-ink">Settings</div>
-              {/* Settings, agent execution and files share the same label/value columns. */}
-              <dl className="mt-3 grid grid-cols-1 gap-x-6 gap-y-3 sm:grid-cols-2">
-                {([
-                  ["model", shortModel(peeked.base_model) || "\u2014"],
-                  ["method", peeked.training_method || "\u2014"],
-                  ...(peeked.training_method === "gkd" ? [[
-                    "teacher model", String(peeked.method_config?.teacher_model || "\u2014"),
-                  ]] : []),
-                  ...(peeked.training_method === "online_dpo" ? [[
-                    "reward model", String(peeked.method_config?.reward_model || "\u2014"),
-                  ]] : []),
-                  [
-                    "maximum GPUs",
-                    `${peeked.gpu_provider} · ${peeked.num_gpus ? peeked.num_gpus : "∞"}`,
-                  ],
-                  ["GPU allocation", gpuAllocationLabel(peeked.gpu_allocation_mode)],
-                  ["generation backend", peeked.generation_backend],
-                  ["Mid-training evaluation", peeked.adaptive_mid_training_evaluation ? "Agent decides" : "Off"],
-                  ["queue limit", peeked.max_queue_wait_hours ? `${peeked.max_queue_wait_hours} h` : "Unlimited"],
-                  ["final model destination", peeked.model_save_policy ? (peeked.model_save_policy.weights === "hf" ? "Hugging Face" : "GPU machine") : "Not recorded"],
-                  ["model save path", peeked.model_save_policy ? (peeked.model_save_policy.weights === "hf" ? peeked.model_save_policy.hf_repo_id : peeked.model_save_policy.remote_dir) || "Not set" : "Not recorded"],
-                  ...(peeked.model_save_policy?.weights === "hf" ? [["repository visibility", peeked.model_save_policy.hf_private ? "Private" : "Public"]] : []),
-                  ["iterations", peeked.iteration_budget ? String(peeked.iteration_budget) : "\u221e"],
-                  ["budget", peeked.max_cost_usd ? `$${peeked.max_cost_usd}` : "\u221e"],
-                  ["time limit", peeked.max_runtime_hours ? `${peeked.max_runtime_hours} h` : "\u221e"],
-                  ["test metric / target", `${fmtMetric(peeked.metric)} · ${peeked.metric_direction === "min" ? "Min" : "Max"}`],
-                  ["validation metric / target", `${fmtMetric(peeked.validation_metric)} · ${peeked.validation_metric_direction === "min" ? "Min" : "Max"}`],
-                  ["stop threshold", peeked.stop_threshold != null ? String(peeked.stop_threshold) : "not set"],
-                ] as [string, string][]).map(([k, v]) => (
-                  <div key={k} className="grid min-w-0 grid-cols-[minmax(0,0.85fr)_minmax(0,1.15fr)] items-start gap-3">
-                    <dt className="break-words font-mono text-[0.68rem] uppercase tracking-[0.14em] text-slate-500">
-                      {k}
-                    </dt>
-                    {/* `∞` is a small glyph at this size — it sits around the
-                        x-height of the digits beside it and reads as a smudge
-                        rather than as "no cap". Only the symbol grows; a number
-                        stays the size of every other value in the row. */}
-                    <dd
-                      title={k === "model" ? peeked.base_model || v : v}
-                      className={`break-words font-mono text-slate-200 ${
-                        v === "\u221e" ? "text-base leading-none" : "text-2xs"
-                      }`}
-                    >{v}</dd>
-                  </div>
-                ))}
-              </dl>
-            </div>
-
-            {peeked.agents?.some((a) => a.agent_id !== "evaluation") && (
-              <div className="border-t border-hair pt-4">
-                <div className="font-mono text-2xs uppercase tracking-[0.16em] text-ink">
-                  Agent configuration
-                </div>
-                {/* Read back from the heartbeats, not from the agents table:
-                    config is editable between runs, so the table says what an
-                    agent would run on today, not what this run used. An agent
-                    reconfigured mid-run shows every model it ran on. */}
-                <dl className="mt-3 grid grid-cols-1 gap-x-6 gap-y-3 sm:grid-cols-2">
-                  {peeked.agents.filter((a) => a.agent_id !== "evaluation").map((a) => (
-                    <div key={a.agent_id} className="grid min-w-0 grid-cols-[minmax(0,0.85fr)_minmax(0,1.15fr)] items-start gap-3">
-                      <dt className="break-words font-mono text-[0.68rem] uppercase tracking-[0.14em] text-slate-500">
-                        {a.agent_id}
-                      </dt>
-                      {a.variants.filter((v) => a.agent_id !== "data" || (v.driver !== "holdout_data_runner" && v.model !== "no-llm")).map((v) => (
-                        <dd
-                          key={`${v.driver}/${v.model}`}
-                          title={`${v.driver} · ${v.model} · ${v.heartbeats} heartbeat${v.heartbeats === 1 ? "" : "s"}`}
-                          className="col-start-2 break-words font-mono text-2xs text-slate-200"
-                        >
-                          {agentExecutionLabel(v.driver, shortModel(v.model)) || "\u2014"}
-                        </dd>
-                      ))}
-                    </div>
-                  ))}
-                </dl>
-              </div>
-            )}
-
-            <div className="border-t border-hair pt-4">
-              <div className="font-mono text-2xs uppercase tracking-[0.16em] text-ink">Input files</div>
-              <dl className="mt-3 grid grid-cols-1 gap-x-6 gap-y-3 sm:grid-cols-2">
-                {peeked.files.map((f) => (
-                  <div key={f.role} className="grid grid-cols-[minmax(0,0.85fr)_minmax(0,1.15fr)] items-start gap-3 font-mono text-2xs">
-                    <dt className="break-words text-slate-500">{f.role}</dt>
-                    <dd className="flex min-w-0 flex-wrap items-center gap-2">
-                      {f.kind === "none" ? (
-                        <span className="text-slate-600">
-                          not given
-                        </span>
-                      ) : f.remote && f.url ? (
-                        // Fetched from the hub, so there is nothing of it here
-                        // to preview. The page it came from is the answer.
-                        // Written the same way as the files beside it: a
-                        // catalogued input is <dataset>/<what it is>, whether
-                        // that is a filename or a hub id.
-                        <>
-                          <a
-                            href={f.url}
-                            target="_blank"
-                            rel="noreferrer"
-                            title={f.url}
-                            className="min-w-0 truncate text-slate-300 hover:text-brass-300 hover:underline"
-                          >
-                            {f.kind === "registered" ? `${f.name}/${f.detail}` : f.name}
-                          </a>
-                          {f.kind === "registered" && <SourceTag kind="registered" />}
-                          <SourceTag kind="huggingface" />
-                        </>
-                      ) : f.kind === "registered" ? (
-                        // In the catalogue, so it can be opened. In place,
-                        // and on the file that was clicked: you came here to
-                        // read one of this run's inputs, so closing belongs
-                        // back on this run, not on the Files page.
-                        <>
-                          <button
-                            onClick={() => setFilePeek({ name: f.name, file: f.detail })}
-                            title={f.detail}
-                            className="min-w-0 truncate text-left text-slate-300 hover:text-brass-300 hover:underline"
-                          >
-                            {`${f.name}/${f.detail}`}
-                          </button>
-                          <SourceTag kind={f.kind} />
-                        </>
-                      ) : (
-                        <>
-                          {/* A hub id or a query IS the answer; for a file it is
-                              the path that says where it came from. */}
-                          <span className="min-w-0 truncate text-slate-300" title={f.detail}>
-                            {f.kind === "huggingface" || f.kind === "query" ? f.name : (f.detail || f.name)}
-                          </span>
-                          <SourceTag kind={f.kind} />
-                        </>
-                      )}
-                    </dd>
-                  </div>
-                ))}
-              </dl>
-            </div>
-          </div>
-        )}
-      </Modal>
-
-      {/* An input file of that run, opened where it was named. */}
-      <Modal
-        open={!!filePeek}
-        title={filePeek ? (filePeek.file ? `${filePeek.name}/${filePeek.file}` : filePeek.name) : ""}
-        width="max-w-3xl"
-        onClose={() => setFilePeek(null)}
-      >
-        {filePeek && (
-          <FileSetView
-            name={filePeek.name}
-            file={filePeek.file}
-            onLeave={() => { setFilePeek(null); setTaskPeek(null); }}
-          />
-        )}
-      </Modal>
+      <TaskDetailsModal run={taskPeek} onClose={() => setTaskPeek(null)} />
 
       <div className="mt-auto min-h-[72px]">
         <Pager
