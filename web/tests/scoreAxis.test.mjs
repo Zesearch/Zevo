@@ -6,13 +6,25 @@ const source = readFileSync(new URL('../src/lib/scoreAxis.ts', import.meta.url),
 const { code } = await transformWithEsbuild(source, 'scoreAxis.ts', { loader: 'ts' });
 const { scoreAxis } = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
 
-test('percentage ranges include all scores with agreed padding and outward rounding', () => {
-  for (const [values, min, max] of [[[60, 67], 58, 70], [[33, 66], 25, 75], [[64, 65], 62, 67]]) {
+test('percentage padding is 10% of the span, bounded to 2–5 points without tick expansion', () => {
+  for (const [values, min, max] of [[[60, 67], 58, 69], [[33, 66], 29.7, 69.3], [[64, 65], 62, 67], [[10, 90], 5, 95]]) {
     const axis = scoreAxis(values, true);
     assert.equal(axis.yMin, min);
     assert.equal(axis.yMax, max);
-    assert.equal(axis.yTicks[0], min);
-    assert.equal(axis.yTicks.at(-1), max);
+    assert(axis.yTicks.length >= 4 && axis.yTicks.length <= 6);
+    assert(axis.yTicks.every(t => t >= min && t <= max));
+  }
+});
+
+test('ticks stay sparse across narrow, wide, and boundary ranges', () => {
+  for (let lo = 0; lo <= 100; lo += 2.5) {
+    for (const span of [0, 1, 7, 20, 33, 80, 100]) {
+      const values = [lo, Math.min(100, lo + span)];
+      const { yMin, yMax, yTicks } = scoreAxis(values, true);
+      assert(yTicks.length >= 2 && yTicks.length <= 6);
+      assert(yTicks.every(t => t >= yMin && t <= yMax));
+      assert(values.every(v => v >= yMin && v <= yMax));
+    }
   }
 });
 

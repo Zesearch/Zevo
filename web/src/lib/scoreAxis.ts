@@ -5,30 +5,34 @@ export function scoreAxis(values: number[], percentage: boolean) {
   const lo = Math.min(...finite);
   const hi = Math.max(...finite);
   const span = hi - lo;
-  const padding = Math.max(span * 0.15,
-    percentage ? 2 : span === 0 ? Math.max(Math.abs(hi) * 0.05, 0.001) : 0);
-  const lower = percentage ? Math.max(0, Math.min(100, lo - padding)) : lo - padding;
-  const upper = percentage ? Math.max(0, Math.min(100, hi + padding)) : hi + padding;
-  const roughStep = (upper - lower) / 5 || 1;
-  const magnitude = 10 ** Math.floor(Math.log10(roughStep));
-  const fraction = roughStep / magnitude;
-  // Round the interval down to a readable 1/2/5 step, yielding ~5–10 intervals.
-  const niceFraction = fraction >= 5 ? 5 : fraction >= 2 ? 2 : 1;
-  const step = Math.max(niceFraction * magnitude, percentage ? 1 : 0);
+  const padding = percentage
+    ? Math.min(5, Math.max(2, span * 0.1))
+    : span > 0 ? span * 0.1 : Math.max(Math.abs(hi) * 0.05, 0.001);
   const clean = (value: number) => Number(value.toPrecision(12));
-  let yMin = clean(Math.floor(lower / step) * step);
-  let yMax = clean(Math.ceil(upper / step) * step);
-  if (percentage) {
-    yMin = Math.max(0, yMin);
-    yMax = Math.min(100, yMax);
-  }
+  // Keep padding independent of tick rounding, so wide ranges stay compact.
+  let yMin = clean(percentage ? Math.max(0, Math.min(100, lo - padding)) : lo - padding);
+  let yMax = clean(percentage ? Math.max(0, Math.min(100, hi + padding)) : hi + padding);
   if (yMax <= yMin) {
-    yMin = percentage && yMin >= 100 ? 100 - step : yMin;
-    yMax = percentage ? Math.min(100, yMin + step) : yMin + step;
+    yMin = percentage && yMin >= 100 ? 98 : yMin;
+    yMax = percentage ? Math.min(100, yMin + 2) : yMin + padding;
   }
-  const yTicks = Array.from(
-    { length: Math.round((yMax - yMin) / step) + 1 },
-    (_, index) => clean(yMin + index * step),
-  );
+  const roughStep = (yMax - yMin) / 4;
+  const magnitude = 10 ** Math.floor(Math.log10(roughStep));
+  let yTicks: number[] = [];
+  let best = Infinity;
+  for (const scale of [0.1, 1, 10]) {
+    for (const fraction of [1, 2, 2.5, 5, 10]) {
+      const step = clean(fraction * magnitude * scale);
+      if (percentage && (step < 1 || !Number.isInteger(step))) continue;
+      const start = Math.ceil(yMin / step - 1e-10);
+      const end = Math.floor(yMax / step + 1e-10);
+      const count = end - start + 1;
+      if (count < 2 || count > 6) continue;
+      const penalty = Math.abs(count - 5);
+      if (penalty >= best) continue;
+      best = penalty;
+      yTicks = Array.from({ length: count }, (_, index) => clean((start + index) * step));
+    }
+  }
   return { yMin, yMax, yTicks };
 }
