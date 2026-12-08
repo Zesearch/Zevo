@@ -1,5 +1,5 @@
-import { Fragment } from "react";
-import { scoreAxis } from "../lib/scoreAxis";
+import { Fragment, useState } from "react";
+import { scoreAxis, visibleScoreTicks } from "../lib/scoreAxis";
 import { InlineMarkdown } from "./Markdown";
 import {
   Area, CartesianGrid, ComposedChart, Line, ResponsiveContainer, Tooltip, XAxis, YAxis,
@@ -56,6 +56,7 @@ export function IterationChart({
   metricDirection?: "max" | "min";
   metric?: string;
 }) {
+  const [chartHeight, setChartHeight] = useState(0);
   if (!history || history.length === 0) return null;
   const sorted = ordered(history);
 
@@ -107,6 +108,8 @@ export function IterationChart({
   // Include baseline and both measured series, with padding instead of a
   // forced zero baseline. Percentage metrics remain bounded by 0–100%.
   const { yMin, yMax, yTicks } = scoreAxis(nums, percentage);
+  // Plot excludes margins (38 + 4), the 50px x-axis, and 28px label reserve.
+  const shownTicks = visibleScoreTicks(yTicks, yMin, yMax, chartHeight - 120);
   const chartValue = (value: number) => percentage
     ? `${value.toFixed(1)}%`
     : Number(value.toFixed(3)).toString();
@@ -127,8 +130,8 @@ export function IterationChart({
       ? key === "validation"
       : typeof other !== "number" || v > other;
     // Higher score above, lower score below. Equal dots split in opposite
-    // directions. The x-axis tick is pushed farther down below the plot, so a
-    // low baseline label remains readable without reversing this ordering.
+    // directions. Y-axis bottom padding reserves room for the lower label,
+    // including its descenders, above the x-axis even at the domain minimum.
     const dy = above ? -16 : 20;
     return (
       <text
@@ -165,8 +168,8 @@ export function IterationChart({
           every label into the same width. */}
       <div className="mt-2 min-h-[200px] flex-1 overflow-x-auto">
       <div className="h-full" style={{ minWidth: chart.length * PX_PER_POINT }}>
-      <ResponsiveContainer width="100%" height="100%">
-        <ComposedChart data={chart} margin={{ top: 38, right: 12, left: -8, bottom: 4 }}>
+      <ResponsiveContainer width="100%" height="100%" onResize={(_, height) => setChartHeight(Math.round(height))}>
+        <ComposedChart data={chart} style={{visibility: chartHeight > 0 ? "visible" : "hidden"}} margin={{ top: 38, right: 12, left: -8, bottom: 4 }}>
           <defs>
             <linearGradient id="iter-acc" x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stopColor="rgb(var(--phosphor-400))" stopOpacity={0.32} />
@@ -181,7 +184,11 @@ export function IterationChart({
           <YAxis
             stroke="rgb(var(--night-500))" fontSize={15} tick={{ fill: "rgb(var(--night-300))" }}
             domain={[yMin, yMax]} allowDecimals={!percentage}
-            ticks={yTicks}
+            padding={{ bottom: 28 }}
+            ticks={shownTicks}
+            // Choose ticks from the measured height, preserving both ends.
+            // Recharts must not refilter them after its font measurement.
+            interval={0}
             tickFormatter={(v) => percentage
               ? String(Math.round(Number(v)))
               : Number(Number(v).toFixed(3)).toString()}

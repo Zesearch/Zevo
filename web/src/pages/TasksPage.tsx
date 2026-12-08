@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import useSWR from "swr";
 import { ListChecks, Pencil, Plus, Search, Trash2, X } from "lucide-react";
@@ -142,6 +142,8 @@ export function TasksPage() {
     { name: string; file: string; split?: string } | null
   >(null);
   const [params, setParams] = useSearchParams();
+  const linkedTask = params.get("task");
+  useEffect(() => { if (linkedTask) setDetail(linkedTask); }, [linkedTask]);
   const query = params.get("q") ?? "";
   const setQuery = (v: string) => setParams(v ? { q: v } : {}, { replace: true });
   // 0 means "as many as fit"; anything else is an explicit choice.
@@ -376,10 +378,11 @@ export function TasksPage() {
         description={addingSetting
           ? "Choose what to pin and what Zevo can explore."
           : "Review saved configurations, adjust their constraints, or start a run."}
-        onClose={() => { setAddingSetting(false); setDetail(null); }}
+        onClose={() => { setAddingSetting(false); setDetail(null); const next = new URLSearchParams(params); next.delete("task"); next.delete("setting"); setParams(next, {replace:true}); }}
       >
         {opened && (
           <TaskSettingHistory
+            initialSettingId={params.get("setting") || ""}
             task={opened.name}
             onRun={(s) => runSetting(opened, s)}
             onOpenDataset={(name, file, split) =>

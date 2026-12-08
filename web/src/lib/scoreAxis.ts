@@ -9,9 +9,14 @@ export function scoreAxis(values: number[], percentage: boolean) {
     ? Math.min(5, Math.max(2, span * 0.1))
     : span > 0 ? span * 0.1 : Math.max(Math.abs(hi) * 0.05, 0.001);
   const clean = (value: number) => Number(value.toPrecision(12));
-  // Keep padding independent of tick rounding, so wide ranges stay compact.
+  // Round percentage bounds outward by at most one point, independently
+  // of the tick step, so near-integer ticks remain inside a compact range.
   let yMin = clean(percentage ? Math.max(0, Math.min(100, lo - padding)) : lo - padding);
   let yMax = clean(percentage ? Math.max(0, Math.min(100, hi + padding)) : hi + padding);
+  if (percentage) {
+    yMin = Math.floor(yMin);
+    yMax = Math.ceil(yMax);
+  }
   if (yMax <= yMin) {
     yMin = percentage && yMin >= 100 ? 98 : yMin;
     yMax = percentage ? Math.min(100, yMin + 2) : yMin + padding;
@@ -35,4 +40,15 @@ export function scoreAxis(values: number[], percentage: boolean) {
     }
   }
   return { yMin, yMax, yTicks };
+}
+
+/** Fit labels to measured plot height without font-dependent auto filtering. */
+export function visibleScoreTicks(ticks: number[], yMin: number, yMax: number, height: number) {
+  if (height <= 0) return [];
+  if (ticks.length < 3 || yMax <= yMin) return ticks;
+  for (let count = ticks.length; count >= 2; count--) {
+    const selected = Array.from({length: count}, (_, i) => ticks[Math.round(i * (ticks.length - 1) / (count - 1))]);
+    if (selected.slice(1).every((value, i) => (value - selected[i]) * height / (yMax - yMin) >= 24)) return selected;
+  }
+  return [ticks[0], ticks[ticks.length - 1]];
 }

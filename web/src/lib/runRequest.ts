@@ -1,10 +1,15 @@
 import type { GenerationBackend, GpuProvider } from "./api";
-export type InputBinding = {role:string; kind:"registered"|"huggingface"|"uploaded"|"query"|"path"|"none"|"columns"; name:string; detail:string; remote:boolean; url:string};
-export type InputSuite = {name:string; metric?:string; metric_direction?:string; files:InputBinding[]};
+export type InputBinding = {role:string; query?:string; kind:"registered"|"huggingface"|"uploaded"|"query"|"path"|"none"|"columns"; name:string; detail:string; remote:boolean; url:string};
+export type InputSuite = {name:string; metric?:string; inference_query?:string; metric_direction?:string; files:InputBinding[]};
 export type RunRequest = {
   task_name: string;
   task_predefined: boolean;
+  task_ref?: string | null;
+  setting_ref?: string | null;
+  setting_name?: string;
   task_objective: string;
+  model_query?: string;
+  method_query?: string;
   base_model: string;
   training_method: string;
   method_config: Record<string, unknown>;

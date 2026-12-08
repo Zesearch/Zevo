@@ -19,6 +19,7 @@ def input_suites(req: dict, sources: dict, holdout: dict, *, reveal_holdout: boo
             path = primary.get(f"{lane}_set") or req.get(f"{lane}_set")
             if path:
                 active = [{"name": lane, "test_set": path,
+                    "inference_query": primary.get(f"{lane}_inference_query") or primary.get("inference_query", ""),
                     "answer_fields": primary.get(f"{lane}_answer_fields", []),
                     "sample_submission": primary.get(f"{lane}_sample_submission", ""),
                     "evaluation_script": primary.get(f"{lane}_evaluation_script") or primary.get("evaluation_script", ""),
@@ -44,6 +45,7 @@ def input_suites(req: dict, sources: dict, holdout: dict, *, reveal_holdout: boo
                 {"role": "evaluation script", **classify(str(member.get("evaluation_script") or ""))},
             ]
             members.append({"name": name, "metric": member.get("metric", ""),
+                            "inference_query": str(member.get("inference_query") or ""),
                             "metric_direction": member.get("metric_direction", "max"), "files": bindings})
         result[lane] = members
     return result
