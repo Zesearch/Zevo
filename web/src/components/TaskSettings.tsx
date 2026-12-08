@@ -324,7 +324,7 @@ function SettingValidationCard({
  */
 export function TaskSettingHistory({
   task, taskId, onPick, onRun, onOpenDataset, onAddingChange,
-  readOnly = false, busy = false, selectedId = "", modified = false, compact = false, onClear,
+  readOnly = false, busy = false, selectedId = "", initialSettingId = "", modified = false, compact = false, onClear,
 }: {
   task: string;
   taskId?: string;
@@ -345,6 +345,7 @@ export function TaskSettingHistory({
   /** The row whose values are in the form. Marked, because a form that filled
    *  itself in should say what filled it. */
   selectedId?: string;
+  initialSettingId?: string;
   compact?: boolean;
   onClear?: () => void;
   modified?: boolean;
@@ -354,7 +355,8 @@ export function TaskSettingHistory({
   );
   // "" = nothing open, "new" = the blank form, an id = that row being edited.
   const [open, setOpen] = useState("");
-  const [selectedSetting, setSelectedSetting] = useState("");
+  const [selectedSetting, setSelectedSetting] = useState(initialSettingId);
+  useEffect(() => { setSelectedSetting(initialSettingId); }, [initialSettingId, task]);
   const settings = data ?? [];
   const activeSetting = settings.some(setting => setting.id === selectedSetting) ? selectedSetting : settings[0]?.id || "";
   const displayPath = useFileDisplayPath();

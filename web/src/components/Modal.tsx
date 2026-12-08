@@ -9,6 +9,7 @@ export function Modal({
   width = "max-w-xl",
   kicker = "",
   badge,
+  subtitle,
   footer,
   fullscreen = false,
 }: {
@@ -17,6 +18,7 @@ export function Modal({
   title: string;
   /** Sits beside the title — a status that qualifies the name, not a row. */
   badge?: React.ReactNode;
+  subtitle?: React.ReactNode;
   onClose: () => void;
   children: React.ReactNode;
   width?: string;
@@ -52,6 +54,7 @@ export function Modal({
               </h2>
               {badge}
             </div>
+            {subtitle}
           </div>
           <button className="btn shrink-0 !px-2 !py-2" onClick={onClose} aria-label="close">
             <X size={15} />

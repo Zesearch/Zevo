@@ -59,3 +59,20 @@
   .task-inline-details { padding-inline:18px; }
 }
 @media(prefers-reduced-motion:reduce) { .task-dataset-row,.task-dataset-row > svg { transition:none; } }
+
+.task-open-link { color: var(--color-gold, #d2a864); font-size: 14px; text-decoration: underline; text-underline-offset: 4px; }
+.task-query { margin-top: 12px; font-size: 15px; }
+.task-query > div { margin-top: 10px; padding: 12px 14px; border-radius: 8px; background: var(--color-raised, rgba(128,128,128,.07)); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; max-height: 320px; overflow: auto; }
+
+.task-file-binding > div > .task-query:first-child { margin-top: 0; }
+
+.task-inference-query { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; max-height: 320px; overflow: auto; font-size: 15px; }
+
+.task-dataset-static { padding: 14px 13px; border-bottom: 1px solid var(--td-line); }
+.task-training-query .task-inline-details { padding-left: 13px; }
+
+.task-setting-subtitle { display: flex; align-items: baseline; flex-wrap: wrap; gap: 10px; margin-top: 7px; font-size: 13px; }
+.task-setting-subtitle > span:first-child { opacity: .6; }
+.task-setting-subtitle a { color: var(--color-gold, #d2a864); text-decoration: underline; text-underline-offset: 3px; }
+
+.task-config dd.task-setting-query-value { white-space: pre-wrap; max-height: 320px; overflow: auto; overflow-wrap: anywhere; }

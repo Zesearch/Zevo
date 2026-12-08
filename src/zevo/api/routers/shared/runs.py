@@ -3106,8 +3106,13 @@ class RunRequestDTO(BaseModel):
     """What a run was actually given, as recorded when it was created."""
 
     task_name: str
+    task_ref: str | None = None
+    setting_ref: str | None = None
+    setting_name: str = ""
     task_predefined: bool          # does a catalogue task by that name exist now?
     task_objective: str
+    model_query: str = ""
+    method_query: str = ""
     base_model: str
     training_method: str
     method_config: dict[str, Any]
@@ -3184,7 +3189,7 @@ async def get_run_request(
     different question and can differ from what actually ran.
     """
     from zevo.api.routers.ui.tasks import data_source
-    from zevo.db.models import Task
+    from zevo.db.models import Task, TaskSetting
 
     run = (await db.execute(select(Run).where(Run.id == run_id))).scalar_one_or_none()
     if run is None:
@@ -3207,18 +3212,12 @@ async def get_run_request(
         that "not given" would be wrong: it IS specified, just not as a file.
         """
         src = data_source(str(source_snapshot.get("dataset") or req.get("dataset") or ""))
-        if src["kind"] != "none":
-            return src
         query = str(req.get("data_query") or "").strip()
+        if src["kind"] != "none":
+            return {**src, "query": query}
         if not query:
             return src
-        # A hub id inside the query is the concrete thing to show.
-        hub = re.search(r"`?\b([\w.-]+/[\w.-]+)\b`?", query)
-        if hub:
-            # Route it through the same classifier as everything else, so a hub
-            # id the catalogue declares is reported as being in the catalogue.
-            return data_source(hub.group(1))
-        return {"kind": "query", "name": query[:60], "detail": query,
+        return {"kind": "query", "name": "Zevo decides", "detail": query,
                 "remote": False, "url": ""}
 
     # The test set is deliberately absent from the orchestrator's copy of the
@@ -3241,9 +3240,20 @@ async def get_run_request(
                 files.append({**binding, "role": f"{lane} {role}"})
     predefined = (await db.get(Task, run.task_name)) is not None if run.task_name else False
 
+    setting_ref = None
+    if predefined and run.setting_id:
+        setting_ref = (await db.execute(select(TaskSetting.id).where(
+            TaskSetting.id == run.setting_id, TaskSetting.task_name == run.task_name,
+        ))).scalar_one_or_none()
+
     return RunRequestDTO(
         task_name=run.task_name or "",
+        setting_ref=setting_ref,
+        setting_name=run.setting_name or "",
         task_predefined=bool(predefined),
+        model_query=str(req.get("model_query") or ""),
+        method_query=str(req.get("method_query") or ""),
+        task_ref=run.task_name if predefined else None,
         # The problem only. The three sentences `compose_objective` appends say
         # which model, which method and whether data was provided — and this
         # panel renders exactly those three under `Settings`, immediately below.

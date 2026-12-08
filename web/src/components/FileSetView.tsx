@@ -32,9 +32,10 @@ type TaskRef = {
 };
 
 export function FileSetView({
-  name, file: initialFile = "", split = "", onLeave,
+  name, file: initialFile = "", split = "", onLeave, fileOnly = false,
 }: {
   name: string;
+  fileOnly?: boolean;
   /** Open on this file instead of the dataset's default. Callers that
    *  arrive from a named file — a run's input list, say — mean that file,
    *  not whichever one the dataset would show first.
@@ -66,8 +67,8 @@ export function FileSetView({
   // one did I click", one of them wrong.
   const onRemote = !!initialFile && !asLocal && !file;
 
-  const { data: datasets = [] } = useSWR<FileSetDTO[]>("/api/files");
-  const { data: tasks = [] } = useSWR<TaskRef[]>("/api/tasks");
+  const { data: datasets = [] } = useSWR<FileSetDTO[]>(fileOnly ? null : "/api/files");
+  const { data: tasks = [] } = useSWR<TaskRef[]>(fileOnly ? null : "/api/tasks");
   const { data: preview, error: previewError } = useSWR<Preview>(
     onRemote ? null
       : `/api/files/${encodeURIComponent(name)}/preview?n=10`
@@ -85,7 +86,7 @@ export function FileSetView({
 
   return (
     <>
-      {ds && (
+      {!fileOnly && ds && (
         <div>
           <Kicker strong>Files</Kicker>
           {/* One row per subfolder, the folder named once on the left instead
@@ -218,7 +219,7 @@ export function FileSetView({
                 {preview.preview_rows.map((r, i) => (
                   <tr key={i} className="transition hover:bg-raised/60">
                     {preview.columns.map((c) => (
-                      <td key={c} className="max-w-xs truncate px-2.5 py-1.5 text-slate-300">
+                      <td key={c} className={`${fileOnly ? "min-w-40 max-w-md whitespace-pre-wrap break-words align-top" : "max-w-xs truncate"} px-2.5 py-1.5 text-slate-300`}>
                         {typeof r[c] === "object" && r[c] !== null ? JSON.stringify(r[c]) : String(r[c] ?? "")}
                       </td>
                     ))}
@@ -253,7 +254,7 @@ export function FileSetView({
         </pre>
       )}
 
-      {usedBy.length > 0 && (
+      {!fileOnly && usedBy.length > 0 && (
         <div className="mt-5 border-t border-hair pt-4">
           <Kicker strong>Used by following tasks</Kicker>
           <div className="mt-2 flex flex-wrap gap-1.5">
