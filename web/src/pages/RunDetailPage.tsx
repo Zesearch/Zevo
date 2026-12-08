@@ -1,3 +1,4 @@
+import { TaskDetailsModal } from "../components/TaskDetailsModal";
 import { runRefreshInterval, ticketRefreshInterval } from "../lib/polling";
 import { ticketCardLabel } from "../lib/ticketCardLabel";
 import { operationCaption, stageAttemptLabel, withRepairLabel } from "../lib/stageLabels";
@@ -1640,6 +1641,7 @@ function useDuration(
 /** Compact instrument readout row for the header strip: started, duration,
  *  tokens/heartbeats (from the live heartbeat feed) and the authoritative cost. */
 function HeaderTelemetry({ run, runId }: { run: RunDetail; runId: string }) {
+  const [taskOpen, setTaskOpen] = useState(false);
   // Ask the server for THIS run's heartbeats. This used to pull the newest 500
   // across every run and filter by ticket id in the browser, which is correct
   // only while that window still reaches this run — once the table grows past
@@ -1680,7 +1682,8 @@ function HeaderTelemetry({ run, runId }: { run: RunDetail; runId: string }) {
     // Spread across the strip so the last reading ends flush with the panel's
     // right edge, which is what keeps it aligned with the cards below.
     <div className="flex flex-1 flex-wrap items-center justify-between gap-x-10 gap-y-3">
-      <Item label="Task name" value={run.task_name || "—"} title={run.task_name} />
+      <button className="min-w-0 text-left hover:underline" onClick={() => setTaskOpen(true)} aria-label="View task details"><Item label="Task name" value={run.task_name || "—"} title={run.task_name} /></button>
+      <TaskDetailsModal run={taskOpen ? {id:runId,name:run.task_name} : null} onClose={() => setTaskOpen(false)} />
       <Item label="Created time" value={fmtDate(run.started_at)} />
       <Item
         label="Duration"

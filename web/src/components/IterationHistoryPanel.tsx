@@ -1,4 +1,5 @@
 import { Fragment } from "react";
+import { scoreAxis } from "../lib/scoreAxis";
 import { InlineMarkdown } from "./Markdown";
 import {
   Area, CartesianGrid, ComposedChart, Line, ResponsiveContainer, Tooltip, XAxis, YAxis,
@@ -103,29 +104,9 @@ export function IterationChart({
       ? c.validation < (chart[bi].validation as number) ? i : bi
       : c.validation > (chart[bi].validation as number) ? i : bi;
   }, -1);
-  // Use a clean percentage-point scale. For non-negative metrics such as
-  // accuracy, start at zero and end on the next 1/2/5 × 10^n tick: a maximum
-  // of 46 therefore ends at 50, not at an arbitrary padded 58. Metrics that
-  // genuinely contain negative values still receive a symmetric-quality
-  // lower bound instead of being clipped at zero.
-  const lo = Math.min(...nums);
-  const hi = Math.max(...nums);
-  const scaleFloor = lo >= 0 ? 0 : lo;
-  const span = hi - scaleFloor;
-  const roughStep = span > 0
-    ? span / 5
-    : percentage ? 1 : Math.max(Math.abs(hi) / 5, 0.001);
-  const magnitude = 10 ** Math.floor(Math.log10(roughStep));
-  const fraction = roughStep / magnitude;
-  const niceFraction = fraction <= 1 ? 1 : fraction <= 2 ? 2 : fraction <= 5 ? 5 : 10;
-  const tickStep = niceFraction * magnitude;
-  const yMin = lo >= 0 ? 0 : Math.floor(lo / tickStep) * tickStep;
-  const roundedMax = Math.ceil(hi / tickStep) * tickStep;
-  const yMax = roundedMax > yMin ? roundedMax : yMin + tickStep;
-  const yTicks = Array.from(
-    { length: Math.round((yMax - yMin) / tickStep) + 1 },
-    (_, index) => yMin + index * tickStep,
-  );
+  // Include baseline and both measured series, with padding instead of a
+  // forced zero baseline. Percentage metrics remain bounded by 0–100%.
+  const { yMin, yMax, yTicks } = scoreAxis(nums, percentage);
   const chartValue = (value: number) => percentage
     ? `${value.toFixed(1)}%`
     : Number(value.toFixed(3)).toString();

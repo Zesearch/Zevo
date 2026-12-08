@@ -16,12 +16,12 @@
     />
     <title>Zevo</title>
     <!-- Resolve the theme before first paint so a light-mode reader never sees
-         a dark flash. Mirrors lib/theme.ts: saved choice, else the OS. -->
+         a dark flash. Mirrors lib/theme.ts: saved choice, otherwise dark. -->
     <script>
       (function () {
         try {
           var saved = localStorage.getItem("zevo-theme");
-          var light = saved ? saved === "light" : matchMedia("(prefers-color-scheme: light)").matches;
+          var light = saved === "light";
           if (light) document.documentElement.setAttribute("data-theme", "light");
           // Light-theme style: ?light=paper&type=site picks and remembers; the
           // dropdown in the console bar does the same.
