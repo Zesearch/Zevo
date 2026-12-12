@@ -383,6 +383,23 @@ async def checkpoint_execution(session, run, ticket):
     return row if row and _checkpoint_allocation_handoff(run, ticket, row, train) else None
 
 
+def _workload_cleanup_confirmed(row):
+    """A retained allocation can outlive its workload, including a failed one.
+
+    The reconciler emits these reasons only after reading the controller's
+    outcome, which is published after child/Slurm-step cleanup. A terminal
+    status alone is not evidence that a retained allocation is safe to reuse.
+    Stage ordering and checkpoint authorization remain separate admission gates.
+    """
+    meta = row.meta or {}
+    return bool(
+        meta.get("scheduler_state") in _TERMINAL_ALLOCATION_STATES
+        and meta.get("controller_outcome_path")
+        and str(meta.get("scheduler_reason") or "").startswith(
+            ("[workload-retained]", "[workload-released]"))
+    )
+
+
 async def submit_workload(session, *, run, ticket, contract, info, heartbeat_id, sha256, publication=None, continuation=None):
     """Reuse a healthy owned allocation or submit one finite controller job."""
     from sqlalchemy import select
@@ -453,14 +470,18 @@ async def submit_workload(session, *, run, ticket, contract, info, heartbeat_id,
             if (consumer.meta or {}).get("controller_directory") != meta["controller_directory"]:
                 continue
             train = await session.get(Ticket, consumer.ticket_id)
-            # Earlier completed segments remain as bookkeeping rows on the same
-            # Train ticket. The verified current checkpoint supersedes them.
-            if (checkpoint is not None and checkpoint.ticket_id == consumer.ticket_id
-                    and ((checkpoint.meta or {}).get("allocation_owner_row_id") or checkpoint.id) == row.id
+            # Allocation ownership is not workload occupancy. Admission above
+            # still preserves the stage's turn (including repair/collect and
+            # checkpoint handoff), even after its old process has exited.
+            checkpoint_matches = (
+                checkpoint is None or checkpoint.ticket_id != consumer.ticket_id or (
+                    ((checkpoint.meta or {}).get("allocation_owner_row_id") or checkpoint.id) == row.id
                     and checkpoint.instance_id == row.instance_id
                     and (checkpoint.meta or {}).get("controller_directory") == meta["controller_directory"]
                     and aware(consumer.created_at) <= aware(checkpoint.created_at)
-                    and (consumer.meta or {}).get("scheduler_state") == "COMPLETED"):
+                )
+            )
+            if checkpoint_matches and _workload_cleanup_confirmed(consumer):
                 continue
             if run.gpu_allocation_mode == "per_run":
                 return waiting_submission(blocker=train, contract=contract, info=info,

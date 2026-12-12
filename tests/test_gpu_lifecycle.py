@@ -464,7 +464,9 @@ async def test_checkpoint_inference_borrows_only_verified_idle_train_allocation(
     request = dict(request_id='checkpoint-111', ticket_id='train-1', step=111)
     stage = dict(request=request, job_row_id='owner', inference_ticket_id='infer-1', evaluation_ticket_id='infer-1', resume_queued=False)
     meta = dict(controller_directory='/controller', scheduler_state='COMPLETED', nodes=1,
-                checkpoint_yield='checkpoint-111')
+                checkpoint_yield='checkpoint-111',
+                controller_outcome_path='/controller/outcomes/train.json',
+                scheduler_reason='[workload-retained] workload exited')
     if scenario == 'running':
         meta['scheduler_state'] = 'RUNNING'
     if scenario == 'resumed':

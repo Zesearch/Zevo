@@ -23,7 +23,16 @@ async def db():
 
 
 @pytest.mark.asyncio
-async def test_dispatch_uses_released_checkpoint_execution_on_live_owner(db, tmp_path, monkeypatch):
+@pytest.mark.parametrize('child_agent', ['inference', 'evaluation'])
+@pytest.mark.parametrize('old_state,cleanup_confirmed,dispatches', [
+    ('COMPLETED', True, True), ('FAILED', True, True),
+    ('CANCELLED', True, True), ('TIMEOUT', True, True),
+    ('OUT_OF_MEMORY', True, True),
+    ('COMPLETED', False, False), ('FAILED', False, False),
+    ('RUNNING', True, False), ('UNKNOWN', True, False),
+])
+async def test_dispatch_uses_released_checkpoint_execution_on_live_owner(
+        db, tmp_path, monkeypatch, child_agent, old_state, cleanup_confirmed, dispatches):
     from zevo.engine.run import remote_jobs
     commands = []
     async def ssh(info, command, **kwargs):
@@ -32,12 +41,14 @@ async def test_dispatch_uses_released_checkpoint_execution_on_live_owner(db, tmp
     monkeypatch.setattr(remote_jobs, '_ssh', ssh)
     run = Run(id='run', metric='accuracy', gpu_allocation_mode='per_run', status='running')
     train = Ticket(id='train', run_id=run.id, agent_id='train', status='waiting_external')
-    child = Ticket(id='next', run_id=run.id, agent_id='inference', status='running')
+    child = Ticket(id='next', run_id=run.id, agent_id=child_agent, status='running')
     now = datetime.now(timezone.utc)
     owner = InfraInstance(id='owner', run_id=run.id, ticket_id=train.id, provider='cluster',
         instance_id='123', gpu_count=4, created_at=now - timedelta(hours=1),
         meta={'resource_request': True, 'controller_directory': '/controller', 'nodes': 1,
-              'scheduler_state': 'COMPLETED', 'checkpoint_yield': 'old', 'checkpoint_resume': 'old'})
+              'scheduler_state': old_state, 'checkpoint_yield': 'old', 'checkpoint_resume': 'old',
+              'controller_outcome_path': '/controller/outcomes/old.json',
+              'scheduler_reason': '[workload-retained] workload exited' if cleanup_confirmed else ''})
     db.add_all([run, train, child, owner]); await db.commit()
     inp = inputs(tmp_path)
     row = await _submit_validated_slurm_stage(db, run=run, ticket=child, inp=inp, heartbeat_id='hb')
@@ -48,17 +59,24 @@ async def test_dispatch_uses_released_checkpoint_execution_on_live_owner(db, tmp
     request = {'request_id': 'latest', 'ticket_id': train.id, 'step': 2447}
     child.payload = {'mid_training_checkpoint': request}
     run.lifecycle = {'adaptive_checkpoints': {'latest': {
-        'request': request, 'job_row_id': 'checkpoint', 'inference_ticket_id': child.id}}}
+        'request': request, 'job_row_id': 'checkpoint', f'{child_agent}_ticket_id': child.id}}}
     db.add(InfraInstance(id='checkpoint', run_id=run.id, ticket_id=train.id, provider='cluster',
         instance_id='123', gpu_count=4, created_at=now, released_at=now,
         meta={'allocation_owner_row_id': owner.id, 'controller_directory': '/controller',
               'scheduler_state': 'COMPLETED', 'checkpoint_yield': 'latest'}))
     await db.commit()
     async with async_sessionmaker(db.bind, expire_on_commit=False)() as restarted:
-        assert await dispatch_waiting_stages(restarted) == 1
+        assert await dispatch_waiting_stages(restarted) == int(dispatches)
         assert await dispatch_waiting_stages(restarted) == 0
     await db.refresh(row)
+    if not dispatches:
+        assert row.instance_id == ''
+        assert not any('requests/hb.json' in cmd for cmd in commands)
+        return
     assert row.instance_id == '123' and row.meta['allocation_owner_row_id'] == owner.id
+    await db.refresh(owner)
+    assert owner.released_at is None
+    assert owner.meta['scheduler_state'] == old_state
     assert len([cmd for cmd in commands if 'requests/hb.json' in cmd]) == 1
     assert not any('sbatch --parsable' in cmd for cmd in commands)
 

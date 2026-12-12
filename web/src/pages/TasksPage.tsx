@@ -143,7 +143,8 @@ export function TasksPage() {
   >(null);
   const [params, setParams] = useSearchParams();
   const linkedTask = params.get("task");
-  useEffect(() => { if (linkedTask) setDetail(linkedTask); }, [linkedTask]);
+  const linkedSetting = params.get("setting");
+  useEffect(() => { setDetail(linkedTask && linkedSetting ? linkedTask : null); }, [linkedTask, linkedSetting]);
   const query = params.get("q") ?? "";
   const setQuery = (v: string) => setParams(v ? { q: v } : {}, { replace: true });
   // 0 means "as many as fit"; anything else is an explicit choice.
