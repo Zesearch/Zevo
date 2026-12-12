@@ -1383,14 +1383,31 @@ async def test_remeasurement_reuses_evaluation_when_primary_member_changes(scena
     assert item["evaluation_id"] == old.id
 
 
+@pytest.mark.parametrize('score', [.2 + .0011, float('nan'), float('inf'), '0.2', True])
+def test_retained_score_rejects_material_or_invalid_changes(score):
+    prior = {'score': .2, 'evaluation_ticket_id': 'eval', 'prediction_work_product_id': 'pred'}
+    assert not rm._same_retained_score(prior, {**prior, 'score': score})
+
+
+def test_score_tail_without_evaluation_provenance_is_not_reused():
+    assert not rm._same_retained_score({'score': .2}, {'score': .2 + 1e-14})
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('lane', ['optimization', 'held_out_test'])
-@pytest.mark.parametrize('invalidate', ['', 'score', 'budget'])
+@pytest.mark.parametrize('invalidate', ['', 'score', 'budget', 'examples', 'predictions', 'rule', 'threshold', 'score_tail', 'score_source'])
 async def test_later_revision_inherits_published_repetition_exemption(scenario, lane, invalidate):
     session, run, originals, root = scenario
     await add_reusable_suite(session, run, originals, root, lane, True)
     baseline = originals[0]
     await add_looping_outputs(session, baseline, root)
+    prefix = 'suite' if lane == 'held_out_test' else 'validation_suite'
+    score_key = f"baseline|0|{baseline.payload['base_model']}"
+    if invalidate in ('score_tail', 'score_source'):
+        holdout = deepcopy(run.holdout)
+        holdout[f'{prefix}_results'][score_key]['math'].update(
+            evaluation_ticket_id='original-eval', prediction_work_product_id='original-predictions')
+        run.holdout = holdout
     config = load_inference_config(config_file(root))
     config.measurement.max_new_tokens = 512
     expanded = root / 'expanded.json'
@@ -1402,12 +1419,32 @@ async def test_later_revision_inherits_published_repetition_exemption(scenario, 
     await rm._plan_retention(session, run, old, ['math'])
     assert old['cohort'][0]['retained_only']
     assert old['cohort'][0]['retained']['math']['reason'] == 'repetition_dominated_truncation'
+    prior = old['cohort'][0]['retained']['math']
+    if invalidate == 'examples':
+        # A legacy report used three beginning/ending previews; current reports
+        # use one full-text preview. Neither change alters the measurement.
+        legacy_examples = [{'beginning': 'old', 'ending': 'preview'}] * 3
+        prior['evidence']['examples'] = legacy_examples
+        prior['assets']['generation_diagnostics']['meta']['truncation_analysis']['examples'] = legacy_examples
+    elif invalidate == 'predictions':
+        prior['evidence']['predictions_sha256'] = 'different-predictions'
+    elif invalidate == 'rule':
+        prior['evidence']['repetition']['rule'] = 'different-rule'
+    elif invalidate == 'threshold':
+        prior['evidence']['truncation_target'] = .99
     old['status'] = 'published'
     rm._store(run, old)
     if invalidate == 'score':
         holdout = deepcopy(run.holdout)
         prefix = 'suite' if lane == 'held_out_test' else 'validation_suite'
         holdout[f'{prefix}_results'][f"baseline|0|{baseline.payload['base_model']}"]['math']['score'] = .99
+        run.holdout = holdout
+    elif invalidate in ('score_tail', 'score_source'):
+        holdout = deepcopy(run.holdout)
+        score = holdout[f'{prefix}_results'][score_key]['math']
+        score['score'] += .0009
+        if invalidate == 'score_source':
+            score['evaluation_ticket_id'] = 'new-evaluation'
         run.holdout = holdout
     new = deepcopy(old)
     new.update(id='second', status='running', configs={'math': str(expanded), 'qa': str(expanded)},
@@ -1419,15 +1456,23 @@ async def test_later_revision_inherits_published_repetition_exemption(scenario, 
         new['configs']['math'] = str(latest)
     await rm._plan_retention(session, run, new, ['qa'])
     item = new['cohort'][0]
-    assert item['active_members'] == (['math', 'qa'] if invalidate else ['qa'])
-    assert ('math' in item['retained']) == (not invalidate)
-    if not invalidate:
+    invalid = invalidate not in ('', 'examples', 'score_tail')
+    assert item['active_members'] == (['math', 'qa'] if invalid else ['qa'])
+    assert ('math' in item['retained']) == (not invalid)
+    if invalidate == 'examples':
+        assert item['retained']['math']['reason'] == prior['reason']
+        assert item['retained']['math']['score'] == prior['score']
+        assert item['retained']['math']['evidence']['examples'] != legacy_examples
+        assert prior['evidence']['examples'] == legacy_examples
+    elif invalidate == 'score_tail':
+        assert item['retained']['math']['score'] == run.holdout[f'{prefix}_results'][score_key]['math']
+    elif not invalid:
         assert item['retained']['math'] == old['cohort'][0]['retained']['math']
     # A futile QA trial restores QA, without losing the inherited math decision
     # or dropping math from the work list when its prior provenance is invalid.
     await rm._restore_ineffective(session, run, new, item, {'qa': 'repetition_dominated'}, {'qa': {}})
-    assert item['active_members'] == (['math'] if invalidate else [])
-    assert item['retained_only'] == (not invalidate)
+    assert item['active_members'] == (['math'] if invalid else [])
+    assert item['retained_only'] == (not invalid)
 
 
 @pytest.mark.asyncio
