@@ -428,6 +428,8 @@ async def submit_workload(session, *, run, ticket, contract, info, heartbeat_id,
             Ticket.status.notin_(["succeeded", "degraded", "failed", "cancelled", "skipped"]),
         ).order_by(InfraInstance.created_at.desc())
     )).scalars().all())
+    checkpoint = await checkpoint_execution(session, run, ticket)
+    from zevo.engine.run.lifecycle import aware
     owner = None
     for row in candidates:
         meta = dict(row.meta or {})
@@ -471,7 +473,15 @@ async def submit_workload(session, *, run, ticket, contract, info, heartbeat_id,
             # Allocation ownership is not workload occupancy. Admission above
             # still preserves the stage's turn (including repair/collect and
             # checkpoint handoff), even after its old process has exited.
-            if _workload_cleanup_confirmed(consumer):
+            checkpoint_matches = (
+                checkpoint is None or checkpoint.ticket_id != consumer.ticket_id or (
+                    ((checkpoint.meta or {}).get("allocation_owner_row_id") or checkpoint.id) == row.id
+                    and checkpoint.instance_id == row.instance_id
+                    and (checkpoint.meta or {}).get("controller_directory") == meta["controller_directory"]
+                    and aware(consumer.created_at) <= aware(checkpoint.created_at)
+                )
+            )
+            if checkpoint_matches and _workload_cleanup_confirmed(consumer):
                 continue
             if run.gpu_allocation_mode == "per_run":
                 return waiting_submission(blocker=train, contract=contract, info=info,
