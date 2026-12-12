@@ -457,6 +457,38 @@ async def _start(session: AsyncSession, run: Run, trigger: Ticket, evidence: dic
         return True
 
 
+def _retention_evidence(evidence: dict) -> dict:
+    """Examples are presentation; all measurement/provenance fields remain binding."""
+    return {key: value for key, value in evidence.items() if key != "examples"}
+
+
+def _retention_asset(role: str, asset: dict) -> dict:
+    asset = deepcopy(asset)
+    if role == "generation_diagnostics":
+        meta = asset.get("meta", {})
+        if isinstance(meta.get("truncation_analysis"), dict):
+            meta["truncation_analysis"] = _retention_evidence(meta["truncation_analysis"])
+    return asset
+
+
+def _same_retained_score(previous: dict | None, current: dict | None) -> bool:
+    if previous == current:
+        return True
+    if not previous or not current:
+        return False
+    # Permit score tolerance only for the same identified evaluation
+    # and prediction artifact. Different evaluations must never be conflated.
+    if not all(previous.get(key) for key in ("evaluation_ticket_id", "prediction_work_product_id")):
+        return False
+    if ({k: v for k, v in previous.items() if k != "score"}
+        != {k: v for k, v in current.items() if k != "score"}):
+        return False
+    a, b = previous.get("score"), current.get("score")
+    return (type(a) in (int, float) and type(b) in (int, float)
+            and math.isfinite(a) and math.isfinite(b)
+            and math.isclose(a, b, rel_tol=0, abs_tol=1e-3))
+
+
 async def _plan_retention(session: AsyncSession, run: Run, batch: Batch, affected: list[str]) -> None:
     """Reuse unchanged predictions; reuse scores separately when available."""
     names = [str(member["name"]) for member in _suite(run, batch["lane"])]
@@ -508,16 +540,21 @@ async def _plan_retention(session: AsyncSession, run: Run, batch: Batch, affecte
             # than the cohort (e.g. repetition). Unrelated later revisions must
             # carry that decision, with its exact artifacts and score, forward.
             prior = published_item.get("retained", {}).get(name, {})
-            if name not in affected and prior and prior.get("score") == scores.get(name):
-                same_assets = all(prior.get("assets", {}).get(role) == asset
+            if name not in affected and prior and _same_retained_score(prior.get("score"), scores.get(name)):
+                same_assets = all(_retention_asset(role, prior.get("assets", {}).get(role, {}))
+                                  == _retention_asset(role, asset)
                                   for role, asset in assets.items())
                 try:
                     same_budget = (inference_execution_contract(load_inference_config(published["configs"][name]))
                                    == inference_execution_contract(load_inference_config(batch["configs"][name])))
                 except (OSError, ValueError, KeyError):
                     same_budget = False
-                if same_assets and same_budget and prior.get("evidence") == ev:
-                    retained[name] = deepcopy(prior)
+                if (same_assets and same_budget
+                    and _retention_evidence(prior.get("evidence", {})) == _retention_evidence(ev)):
+                    retained[name] = {**deepcopy(prior), "evidence": deepcopy(ev),
+                                      "assets": deepcopy(assets)}
+                    if name in scores:
+                        retained[name]["score"] = deepcopy(scores[name])
                     continue
             if name in batch.get("rejected_members", {}):
                 retained[name] = deepcopy(item["originals"][name])
