@@ -41,25 +41,114 @@ for sig in (signal.SIGUSR1, signal.SIGUSR2):
 def cleanup_error(message):
     print("Zevo: cleanup: " + message, file=sys.stderr, flush=True)
 
-def workload_command(script):
-    # SBATCH directives are comments to bash. Apply this workload's container
-    # options to a step, never to the retained controller's batch environment.
-    options = []
+# Request variables are inputs to a subsequent srun, unlike allocation facts
+# (JOB_ID, JOB_NODELIST, JOB_CPUS_PER_NODE) and CUDA_VISIBLE_DEVICES.
+REQUEST_ENV = {
+    "cpus-per-task": "SLURM_CPUS_PER_TASK", "cpus-per-gpu": "SLURM_CPUS_PER_GPU",
+    "mem": "SLURM_MEM_PER_NODE", "mem-per-cpu": "SLURM_MEM_PER_CPU",
+    "mem-per-gpu": "SLURM_MEM_PER_GPU", "gpus": "SLURM_GPUS",
+    "gpus-per-node": "SLURM_GPUS_PER_NODE", "gpus-per-task": "SLURM_GPUS_PER_TASK",
+    "gpus-per-socket": "SLURM_GPUS_PER_SOCKET", "gres": "SLURM_GRES",
+    "ntasks": "SLURM_NTASKS", "ntasks-per-node": "SLURM_NTASKS_PER_NODE",
+    "ntasks-per-gpu": "SLURM_NTASKS_PER_GPU", "ntasks-per-core": "SLURM_NTASKS_PER_CORE",
+    "ntasks-per-socket": "SLURM_NTASKS_PER_SOCKET", "nodes": "SLURM_NNODES",
+    "cpu-bind": "SLURM_CPU_BIND", "gpu-bind": "SLURM_GPU_BIND",
+    "mem-bind": "SLURM_MEM_BIND", "distribution": "SLURM_DISTRIBUTION",
+    "hint": "SLURM_HINT", "threads-per-core": "SLURM_THREADS_PER_CORE",
+    "tres-per-task": "SLURM_TRES_PER_TASK", "tres-bind": "SLURM_TRES_BIND",
+}
+REQUEST_KEYS = set(REQUEST_ENV.values()) | {
+    "SLURM_NPROCS", "SLURM_STEP_GRES", "SLURM_CPU_BIND_LIST",
+    "SLURM_CPU_BIND_TYPE", "SLURM_CPU_BIND_VERBOSE", "SLURM_MEM_BIND_LIST",
+    "SLURM_MEM_BIND_TYPE", "SLURM_MEM_BIND_VERBOSE",
+}
+
+def workload_command(script, env):
+    options, resources = [], {}
+    aliases = {"c": "cpus-per-task", "n": "ntasks", "N": "nodes", "G": "gpus"}
     for line in script.read_text().splitlines():
         stripped = line.strip()
         if stripped and not stripped.startswith("#"):
             break
-        if stripped.startswith("#SBATCH"):
-            args = shlex.split(stripped[len("#SBATCH"):], comments=True)
-            if args and args[0].startswith("--container"):
-                options.extend(args)
+        if not stripped.startswith("#SBATCH"):
+            continue
+        args = shlex.split(stripped[len("#SBATCH"):], comments=True)
+        i = 0
+        while i < len(args):
+            token = args[i]
+            i += 1
+            if token.startswith("--"):
+                name, sep, value = token[2:].partition("=")
+            elif len(token) >= 2 and token[0] == "-" and token[1] in aliases:
+                name, value = aliases[token[1]], token[2:]
+                sep = bool(value)
+            else:
+                continue
+            container = name.startswith("container")
+            if name not in REQUEST_ENV and not container:
+                continue
+            if not sep:
+                if i < len(args) and not args[i].startswith("-"):
+                    value = args[i]
+                    i += 1
+                elif container:
+                    options.append("--" + name)
+                    continue
+                else:
+                    raise ValueError("missing Slurm resource value: " + name)
+            if container:
+                options.append("--" + name + "=" + value)
+            else:
+                resources[name] = value
+    if sum(k in resources for k in ("mem", "mem-per-cpu", "mem-per-gpu")) > 1:
+        raise ValueError("conflicting workload memory requests")
+    if "cpus-per-task" in resources and "cpus-per-gpu" in resources:
+        raise ValueError("conflicting workload CPU requests")
+    tres_cpu = [v.split("=", 1)[1] for v in resources.get("tres-per-task", "").split(",")
+                if v.startswith("cpu=")]
+    if len(tres_cpu) > 1 or (tres_cpu and "cpus-per-gpu" in resources):
+        raise ValueError("conflicting workload CPU/TRES requests")
+    cpus = resources.get("cpus-per-task") or (tres_cpu[0] if tres_cpu else None)
+    if cpus is not None and (not cpus.isdecimal() or int(cpus) < 1):
+        raise ValueError("invalid workload cpus-per-task: " + cpus)
+    # Rebuild request inputs from this script, not from the first stage that
+    # acquired the allocation. Unspecified resources use Slurm step defaults.
+    for key in REQUEST_KEYS:
+        env.pop(key, None)
+    env.update({REQUEST_ENV[k]: v for k, v in resources.items()})
+    if cpus is not None:
+        env["SLURM_CPUS_PER_TASK"] = cpus
+        tres = [v for v in env.get("SLURM_TRES_PER_TASK", "").split(",") if v]
+        previous = [v for v in tres if v.startswith("cpu=")]
+        if previous and previous != ["cpu=" + cpus]:
+            raise ValueError("conflicting workload CPU/TRES requests")
+        env["SLURM_TRES_PER_TASK"] = ",".join(
+            ["cpu=" + cpus, *[v for v in tres if not v.startswith("cpu=")]])
     if not options:
         return ["bash", str(script)]
-    # One launcher, as in the non-container path. Workloads may themselves use
-    # srun/torchrun; overlap prevents the outer container step reserving CPUs
-    # from those inner steps. Only one workload is dispatched at a time.
-    return ["srun", "--overlap", "--nodes=1", "--ntasks=1",
-            "--kill-on-bad-exit=1", *options, "bash", str(script)]
+    # The outer step launches one shell, not the training task topology.
+    # Restore requested inputs inside that shell for nested srun, after Slurm
+    # has set its own step environment. Never overwrite task/rank identities
+    # or GPU visibility produced by Slurm.
+    requested = {k: v for k, v in env.items() if k in REQUEST_KEYS}
+    restore = "unset " + " ".join(sorted(REQUEST_KEYS)) + "; "
+    if requested:
+        restore += "export " + " ".join(k + "=" + shlex.quote(v) for k, v in sorted(requested.items())) + "; "
+    restore += 'exec bash "$1"'
+    # Per-task GPU counts, binding and topology belong to the inner workload.
+    # The wrapper uses allocation GPUs by default; do not truncate visibility
+    # to a single worker's GPU count or apply a multi-worker binding to it.
+    for key in REQUEST_KEYS:
+        if key != "SLURM_CPUS_PER_TASK":
+            env.pop(key, None)
+    if cpus is not None:
+        env["SLURM_TRES_PER_TASK"] = "cpu=" + cpus
+    cpu_args = ["--cpus-per-task=" + cpus] if cpus is not None else []
+    # The wrapper shares the existing allocation's memory; per-worker memory
+    # accounting belongs to the inner step, just like its task/GPU topology.
+    return ["srun", "--overlap", "--nodes=1", "--ntasks=1", "--mem=0",
+            *cpu_args, "--kill-on-bad-exit=1", *options,
+            "bash", "-c", restore, "zevo-workload", str(script)]
 
 def stop_slurm_steps():
     # srun workers can live outside the local process group, including on
@@ -149,7 +238,7 @@ while not stopping:
         with open(log_out, "a") as out, open(log_err, "a") as err:
             print("__ATTEMPT__:%s:%s@%s" % (request["ticket_id"], request_path.stem, time.time()), file=out, flush=True)
             print("__PHASE__:%s:starting_workload@%s" % (request["ticket_id"], time.time()), file=out, flush=True)
-            child = subprocess.Popen(workload_command(script), cwd=request["cwd"],
+            child = subprocess.Popen(workload_command(script, env), cwd=request["cwd"],
                                      env=env, stdout=out, stderr=err, start_new_session=True)
             while child.poll() is None:
                 if stopping or (root / "cancel" / request_path.stem).exists():
