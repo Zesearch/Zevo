@@ -125,6 +125,7 @@ from zevo.engine.artifact_validation import (
     materialize_system_scoring_artifacts,
     sanitize_training_against_scoring,
     semantic_record_fingerprints,
+    scoring_record_shingles,
     validate_data_artifacts,
     validate_prediction_artifacts,
 )
@@ -4047,6 +4048,24 @@ def _validate_remote_data_output(result: DataResult, inp: DataTaskInput):
     return spec, recipe
 
 
+def _training_scoring_shingles(run: Run) -> list[list[str]]:
+    from zevo.holdout_storage import resolve_asset
+
+    # Build all Validation + Test exclusions behind the system boundary, after
+    # Data selection. Rebuild from frozen assets for old Runs too; never put
+    # scoring text or answers into the agent's work order.
+    scoring_groups: set[tuple[str, ...]] = set()
+    for key, members in (("validation_set", _validation_sets(run.holdout or {})), ("test_set", _heldout_test_sets(run))):
+        for member in members:
+            source = str(member.get(key) or "")
+            if not source:
+                raise ValueError("scoring contract missing source for decontamination")
+            scoring_groups.update(tuple(g) for g in scoring_record_shingles(
+                resolve_asset(source), excluded_fields=list(member.get("answer_fields") or [])))
+    return [list(g) for g in sorted(scoring_groups)]
+
+
+
 async def _bind_system_validation_artifacts(
     result: DataResult, *, run: Run, ticket: Ticket, work_dir: str,
     inp: DataTaskInput, session: AsyncSession,
@@ -4100,6 +4119,8 @@ async def _bind_system_validation_artifacts(
             "engine Validation contract is incomplete after Data selection"
         )
 
+    blocked_shingles = _training_scoring_shingles(run)
+
     sanitized = None
     remote_package_path = ""
     remote_receipt_path = ""
@@ -4119,6 +4140,7 @@ async def _bind_system_validation_artifacts(
             recipe=recipe.model_dump(mode="json"),
             prepare_script_path=result.prepare_script_path,
             blocked_semantic_fingerprints=blocked,
+            blocked_scoring_shingles=blocked_shingles,
             data_intent_signature=inp.data_intent_signature,
             recipe_path=result.data_recipe_path,
             semantic_fingerprint_version=fingerprint_version,
@@ -4144,6 +4166,7 @@ async def _bind_system_validation_artifacts(
         sanitized = sanitize_training_against_scoring(
             training_dataset=result.training_dataset_path,
             validation_source=validation_source,
+            blocked_scoring_shingles=blocked_shingles,
             semantic_fingerprint_version=fingerprint_version,
             blocked_fingerprints=list(
                 holdout.get("test_semantic_fingerprints") or []

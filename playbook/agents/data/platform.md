@@ -138,7 +138,11 @@ choices, reproducible selection parameters, and measured before/after counts in
 the Data recipe. Respect explicit source and recipe constraints. Later Data
 revisions may select rows only through their explicit `recipe_intent`.
 Structural validation and engine-owned Validation/Test decontamination apply
-at every iteration.
+at every iteration. The engine excludes exact input matches and inputs with
+at least 95% shared unique 8-word shingles relative to the smaller shingle set,
+against all Validation and Test members. Inputs shorter than eight words retain
+exact-match protection. This private filtering belongs to the engine; do not
+request scoring questions or answers to perform it yourself.
 
 When the typed `max_training_rows` field is greater than zero, prepare at most
 that many rows at every iteration. This cap can coexist with filtering,

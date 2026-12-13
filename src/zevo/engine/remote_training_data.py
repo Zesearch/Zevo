@@ -15,6 +15,9 @@ preparation script.
 from __future__ import annotations
 
 import argparse
+import collections
+import re
+import unicodedata
 import hashlib
 import json
 import os
@@ -142,6 +145,8 @@ class RemoteTrainingPackage(BaseModel):
     recipe_hash_version: Literal[1, 2] = 1
     legacy_data_recipe_sha256: str = ""
     blocked_semantic_fingerprints: list[str] = Field(default_factory=list)
+    overlap_policy: Literal["word8-min-coverage-95-v1"] | None = None
+    blocked_scoring_shingles: list[list[str]] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_fingerprints(self) -> "RemoteTrainingPackage":
@@ -160,6 +165,13 @@ class RemoteTrainingPackage(BaseModel):
             raise ValueError(
                 "blocked_semantic_fingerprints must be sorted and unique"
             )
+        if self.blocked_scoring_shingles and not self.overlap_policy:
+            raise ValueError("scoring shingles require a versioned overlap policy")
+        for group in self.blocked_scoring_shingles:
+            if not group or group != sorted(set(group)) or any(
+                not re.fullmatch(_SHA256_PATTERN, value) for value in group
+            ):
+                raise ValueError("scoring shingles must be sorted unique SHA-256 hashes")
         return self
 
 
@@ -289,6 +301,7 @@ def remote_data_signature(
     prepare_script_sha256: str,
     blocked_semantic_fingerprints: Iterable[str] = (),
     semantic_fingerprint_version: int = 3,
+    blocked_scoring_shingles: list[list[str]] | None = None,
 ) -> str:
     """Identity of immutable source + executable recipe + scoring exclusion.
 
@@ -303,6 +316,8 @@ def remote_data_signature(
         "prepare_script_sha256": prepare_script_sha256,
         "blocked_semantic_fingerprints": sorted(set(blocked_semantic_fingerprints)),
     }
+    if blocked_scoring_shingles is not None:
+        value.update(overlap_policy=OVERLAP_POLICY, blocked_scoring_shingles=blocked_scoring_shingles)
     return hashlib.sha256(_canonical_json(value)).hexdigest()
 
 
@@ -322,6 +337,7 @@ def build_remote_training_package(
     data_intent_signature: str,
     recipe_path: str | Path | None = None,
     semantic_fingerprint_version: int = 3,
+    blocked_scoring_shingles: list[list[str]] | None = None,
 ) -> RemoteTrainingPackage:
     script_hash = file_sha256(prepare_script_path)
     recipe_for_hash = recipe
@@ -335,11 +351,14 @@ def build_remote_training_package(
         recipe_for_hash = loaded_recipe
     recipe_hash = recipe_sha256(recipe_for_hash)
     blocked = sorted(set(blocked_semantic_fingerprints))
+    if blocked_scoring_shingles is not None:
+        blocked_scoring_shingles = [list(g) for g in sorted({tuple(sorted(set(g))) for g in blocked_scoring_shingles if g})]
     signature = remote_data_signature(
         spec=spec,
         recipe=recipe,
         prepare_script_sha256=script_hash,
         blocked_semantic_fingerprints=blocked,
+        blocked_scoring_shingles=blocked_scoring_shingles,
         semantic_fingerprint_version=semantic_fingerprint_version,
     )
     return RemoteTrainingPackage(
@@ -354,6 +373,8 @@ def build_remote_training_package(
         data_recipe_sha256=recipe_hash,
         data_signature=signature,
         blocked_semantic_fingerprints=blocked,
+        overlap_policy=OVERLAP_POLICY if blocked_scoring_shingles is not None else None,
+        blocked_scoring_shingles=blocked_scoring_shingles or [],
     )
 
 
@@ -453,8 +474,92 @@ def _semantic_fingerprint(record: dict[str, Any], *, version: int = 3) -> str:
 
 
 
+# Frozen decontamination policy: audit-compatible 8-word coverage >= 95%.
+# Hashes, never scoring text/answers, cross the engine/remote boundary.
+OVERLAP_POLICY = "word8-min-coverage-95-v1"
+
+def _overlap_texts(row):
+    def parsed(v):
+        if isinstance(v, str) and v.lstrip().startswith(('[', '{')):
+            try:
+                return json.loads(v)
+            except ValueError:
+                pass
+        return v
+    for key in ('messages', 'conversations'):
+        ms = parsed(row.get(key))
+        if isinstance(ms, list):
+            result = [m.get('content', m.get('value', '')) for m in ms
+                      if isinstance(m, dict) and m.get('role', m.get('from')) in ('user', 'human')]
+            return [x for x in result if isinstance(x, str) and x.strip()]
+    instruction = parsed(row.get('instruction'))
+    if isinstance(instruction, dict):
+        return [v for v in instruction.values() if isinstance(v, str) and v.strip()]
+    for key in ('question', 'question_content', 'problem', 'prompt', 'query'):
+        value = parsed(row.get(key))
+        if isinstance(value, str) and value.strip():
+            # Keep the underlying question independently of options/prompt wrappers.
+            return [value]
+        if isinstance(value, list):
+            return [m['content'] for m in value if isinstance(m, dict)
+                    and m.get('role') == 'user' and isinstance(m.get('content'), str)]
+    inp = row.get('input')
+    if isinstance(inp, str) and inp.strip():
+        return [inp, (instruction + '\n' + inp)] if isinstance(instruction, str) and instruction.strip() else [inp]
+    if isinstance(instruction, str) and instruction.strip():
+        return [instruction]
+    for key in ('text', 'context', 'passage'):
+        if isinstance(row.get(key), str) and row[key].strip():
+            return [row[key]]
+    return []
+
+
+def scoring_shingles(record: dict[str, Any]) -> list[list[str]]:
+    variants = []
+    for text in _overlap_texts(record):
+        words = re.findall(r"\w+", " ".join(unicodedata.normalize("NFKC", text).casefold().split()))
+        shingles = {hashlib.sha256(" ".join(words[i:i+8]).encode()).hexdigest()
+                    for i in range(len(words)-7)}
+        if shingles:
+            variants.append(sorted(shingles))
+    return variants
+
+
+class ScoringOverlapMatcher:
+    """Lossless rare-anchor retrieval, including both containment directions."""
+
+    def __init__(self, references: Iterable[Iterable[str]] = ()):
+        self.references = [frozenset(r) for r in references if r]
+        self.inverted = collections.defaultdict(list)
+        self.anchors = collections.defaultdict(list)
+        for i, grams in enumerate(self.references):
+            for g in grams:
+                self.inverted[g].append(i)
+        for i, grams in enumerate(self.references):
+            k = len(grams) - (95 * len(grams) + 99) // 100 + 1
+            for g in sorted(grams, key=lambda g: len(self.inverted[g]))[:k]:
+                self.anchors[g].append(i)
+
+    def matches(self, record: dict[str, Any]) -> bool:
+        if not self.references:
+            return False
+        for variant in scoring_shingles(record):
+            grams = set(variant)
+            candidates = {i for g in grams for i in self.anchors.get(g, ())
+                          if len(self.references[i]) <= len(grams)}
+            k = len(grams) - (95 * len(grams) + 99) // 100 + 1
+            for g in sorted(grams, key=lambda g: len(self.inverted.get(g, ())))[:k]:
+                candidates.update(i for i in self.inverted.get(g, ())
+                                  if len(self.references[i]) > len(grams))
+            if any(len(grams & self.references[i]) * 100 >= 95 * min(len(grams), len(self.references[i]))
+                   for i in candidates):
+                return True
+        return False
+
+
 def _scan_jsonl(
     path: Path, *, blocked: set[str] | None = None, semantic_fingerprint_version: int = 3,
+    overlap: ScoringOverlapMatcher | None = None,
 ) -> tuple[int, list[str], int, str]:
     """Validate a JSONL artifact without retaining a multi-GB dataset in RAM."""
     n_rows = 0
@@ -478,7 +583,7 @@ def _scan_jsonl(
                 if key not in fields:
                     fields.append(key)
             n_rows += 1
-            if blocked and _semantic_fingerprint(row, version=semantic_fingerprint_version) in blocked:
+            if (blocked and _semantic_fingerprint(row, version=semantic_fingerprint_version) in blocked) or (overlap and overlap.matches(row)):
                 removed += 1
     if not n_rows:
         raise ValueError("remote preparation produced zero training rows")
@@ -487,6 +592,7 @@ def _scan_jsonl(
 
 def _filter_jsonl_atomic(
     source: Path, destination: Path, *, blocked: set[str], semantic_fingerprint_version: int = 3,
+    overlap: ScoringOverlapMatcher | None = None,
 ) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(
@@ -504,7 +610,7 @@ def _filter_jsonl_atomic(
                         raise ValueError(
                             f"invalid JSONL at line {line_number}: {exc}"
                         ) from exc
-                    if _semantic_fingerprint(row, version=semantic_fingerprint_version) in blocked:
+                    if _semantic_fingerprint(row, version=semantic_fingerprint_version) in blocked or (overlap and overlap.matches(row)):
                         continue
                     output.write(json.dumps(
                         row, ensure_ascii=False, separators=(",", ":"),
@@ -765,8 +871,9 @@ def finalize_remote_training_data(
             return previous
 
     blocked = set(package.blocked_semantic_fingerprints)
+    overlap = ScoringOverlapMatcher(package.blocked_scoring_shingles)
     n_rows_before, fields, removed, prepared_hash = _scan_jsonl(
-        prepared, blocked=blocked, semantic_fingerprint_version=package.semantic_fingerprint_version,
+        prepared, blocked=blocked, semantic_fingerprint_version=package.semantic_fingerprint_version, overlap=overlap,
     )
     n_rows = n_rows_before - removed
     if not n_rows:
@@ -828,7 +935,7 @@ def finalize_remote_training_data(
 
     materialization_mode: Literal["rewrite", "hardlink", "reflink", "copy"]
     if removed:
-        _filter_jsonl_atomic(prepared, output, blocked=blocked, semantic_fingerprint_version=package.semantic_fingerprint_version)
+        _filter_jsonl_atomic(prepared, output, blocked=blocked, semantic_fingerprint_version=package.semantic_fingerprint_version, overlap=overlap)
         materialization_mode = "rewrite"
         output_hash = file_sha256(output)
     else:
