@@ -374,7 +374,7 @@ def validate_training_data_artifact(training_dataset: str) -> int:
 
 
 # The remote helper is standalone on GPU hosts; it owns the shared algorithm.
-from zevo.engine.remote_training_data import _semantic_fingerprint
+from zevo.engine.remote_training_data import _semantic_fingerprint, scoring_shingles, ScoringOverlapMatcher
 
 
 def semantic_record_fingerprints(
@@ -407,24 +407,46 @@ def semantic_record_fingerprints(
     return fingerprints
 
 
+def scoring_record_shingles(source: str, *, excluded_fields: Sequence[str] = ()) -> list[list[str]]:
+    """Engine-only, answer-free opaque n-gram sets; matches the audited policy."""
+    path = _absolute_file(source, label="scoring source")
+    excluded = set(excluded_fields)
+    groups: set[tuple[str, ...]] = set()
+    def add(rows):
+        for row in rows:
+            groups.update(tuple(g) for g in scoring_shingles(
+                {k: v for k, v in row.items() if k not in excluded}))
+    if path.suffix.lower() == ".csv":
+        _allow_large_csv_fields()
+        with path.open(encoding="utf-8-sig", newline="") as handle:
+            add(csv.DictReader(handle))
+    else:
+        _, rows = _read_records(path, label="scoring source")
+        add(rows)
+    return [list(g) for g in sorted(groups)]
+
+
 def sanitize_training_against_scoring(
     *,
     training_dataset: str,
     validation_source: str,
     blocked_fingerprints: Sequence[str] = (),
+    blocked_scoring_shingles: list[list[str]] | None = None,
     semantic_fingerprint_version: int = 3,
     out_dir: str,
 ) -> SanitizedTrainingArtifact:
-    """Remove exact Validation/Test duplicates without exposing rows to Data."""
+    """Remove exact and configured near duplicates without exposing scoring rows."""
     training_path = _absolute_file(training_dataset, label="training dataset")
     training_columns, training_rows = _read_records(
         training_path, label="training dataset",
     )
     blocked = semantic_record_fingerprints(validation_source, semantic_fingerprint_version=semantic_fingerprint_version)
     blocked.update(str(value) for value in blocked_fingerprints if value)
+    overlap = ScoringOverlapMatcher(blocked_scoring_shingles or [])
     retained = [
         row for row in training_rows
         if _semantic_fingerprint(row, version=semantic_fingerprint_version) not in blocked
+        and not overlap.matches(row)
     ]
     removed = len(training_rows) - len(retained)
     if removed == 0:
