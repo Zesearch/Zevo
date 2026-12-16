@@ -17,6 +17,7 @@
   <a href="#quick-start">Quick Start</a> ·
   <a href="https://zevoai.dev/docs">User Manual</a> ·
   <a href="https://zevoai.dev">Website</a> ·
+  <a href="https://console.zevoai.dev">Platform</a> ·
   <a href="https://github.com/Zesearch/Zevo">GitHub</a>
 </h3>
 
