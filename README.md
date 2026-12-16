@@ -2,7 +2,8 @@
 
 <img src="figs/title.svg" alt="From Zero to Evolved: Autonomous Model Development for Self-Improvement with Zevo" width="100%">
 <h3 style="margin-top: 0.25rem;">
-  Haoyan Yang · Sai Akhil Kogilathota · Xiang Li · Solha Park · Tianming Sha · Jiawei Zhou
+  Haoyan Yang · Sai Akhil Kogilathota · Xiang Li<br>
+  Solha Park · Tianming Sha · Jiawei Zhou
   <br><br>
   Zesearch NLP Lab, Stony Brook University
 </h3>
@@ -12,6 +13,7 @@
 [![Zevo introduction](figs/intro.png)](https://zevoai.dev)
 
 <h3 align="center">
+  <a href="https://arxiv.org/abs/2612.22933">Paper</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="https://zevoai.dev/docs">User Manual</a> ·
   <a href="https://zevoai.dev">Website</a> ·
