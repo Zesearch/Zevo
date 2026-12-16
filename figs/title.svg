@@ -1,6 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1800 170" role="img" aria-labelledby="title description">
-  <title id="title">Zevo: from Zero to evolved</title>
-  <desc id="description">A Self-Improving System For Evolving Language Models</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1800 170" role="img" aria-labelledby="title">
+  <title id="title">From Zero to Evolved: Autonomous Model Development for Self-Improvement with Zevo</title>
   <style>
     .title-text {
       fill: #1f2328;
@@ -8,23 +7,18 @@
       font-size: 58px;
       font-weight: 700;
     }
-    .accent,
-    .brand {
+    .accent {
       fill: #e94f17;
-      font-style: italic;
     }
     @media (prefers-color-scheme: dark) {
       .title-text {
         fill: #f0f6fc;
       }
-      .accent,
-      .brand {
+      .accent {
         fill: #ff6a2b;
       }
     }
   </style>
-  <text class="title-text" x="900" y="65" text-anchor="middle">
-    <tspan class="brand">Zevo</tspan><tspan>: from </tspan><tspan class="accent">Z</tspan><tspan>ero to </tspan><tspan class="accent">evo</tspan><tspan>lved</tspan>
-  </text>
-  <text class="title-text" x="900" y="145" text-anchor="middle">A Self-Improving System For Evolving Language Models</text>
+  <text class="title-text" x="900" y="65" text-anchor="middle">From <tspan class="accent">Z</tspan>ero to <tspan class="accent">Evo</tspan>lved: Autonomous Model</text>
+  <text class="title-text" x="900" y="145" text-anchor="middle">Development for Self-Improvement with <tspan class="accent">Zevo</tspan></text>
 </svg>
