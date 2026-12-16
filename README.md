@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="figs/title.svg" alt="Zevo: from Zero to evolved — A Self-Improving System For Evolving Language Models" width="100%">
+<img src="figs/title.svg" alt="From Zero to Evolved: Autonomous Model Development for Self-Improvement with Zevo" width="100%">
 <h3 style="margin-top: 0.25rem;">
-  Haoyan Yang · Sai Akhil Kogilathota · Jiawei Zhou
+  Haoyan Yang · Sai Akhil Kogilathota · Xiang Li · Solha Park · Tianming Sha · Jiawei Zhou
   <br><br>
   Zesearch NLP Lab, Stony Brook University
 </h3>
@@ -199,11 +199,14 @@ For complete instructions, including file formats, every Task and Run parameter,
 If you use Zevo in your research, please cite:
 
 ```bibtex
-@software{zevo2026,
-  author = {Haoyan Yang and Sai Akhil Kogilathota and Jiawei Zhou},
-  title  = {Zevo: A Self-Improving System for Evolving Language Models},
-  year   = {2026},
-  url    = {https://github.com/Zesearch/Zevo}
+@misc{yang2026zeroevolvedautonomousmodel,
+  title={From Zero to Evolved: Autonomous Model Development for Self-Improvement with Zevo},
+  author={Haoyan Yang and Sai Akhil Kogilathota and Xiang Li and Solha Park and Tianming Sha and Jiawei Zhou},
+  year={2026},
+  eprint={2612.22933},
+  archivePrefix={arXiv},
+  primaryClass={cs.AI},
+  url={https://arxiv.org/abs/2612.22933},
 }
 ```
 
@@ -215,6 +218,9 @@ Zevo is developed by the Zesearch NLP Lab at Stony Brook University:
 
 - Haoyan Yang — [haoyan.yang@stonybrook.edu](mailto:haoyan.yang@stonybrook.edu)
 - Sai Akhil Kogilathota — [saiakhilkogilathota@gmail.com](mailto:saiakhilkogilathota@gmail.com)
+- Xiang Li — [xiang.li.13@stonybrook.edu](mailto:xiang.li.13@stonybrook.edu)
+- Solha Park — [solha.park@stonybrook.edu](mailto:solha.park@stonybrook.edu)
+- Tianming Sha — [tianming.sha@stonybrook.edu](mailto:tianming.sha@stonybrook.edu)
 - Jiawei Zhou — [jiawei.zhou.1@stonybrook.edu](mailto:jiawei.zhou.1@stonybrook.edu)
 
 We are interested in the self-improvement of LLMs and recursive self-improvement (RSI). If you have any questions or ideas, feel free to reach out.
