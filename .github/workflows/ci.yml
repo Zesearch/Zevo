@@ -11,7 +11,27 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      readme_only: ${{ steps.diff.outputs.readme_only }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: diff
+        name: Check for changes outside the root README
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # On PRs, HEAD is the proposed merge with the base branch.
+          if git diff --quiet "$BASE" HEAD -- . ':(top,exclude)README.md'; then
+            echo "readme_only=true" >> "$GITHUB_OUTPUT"
+          fi
+
   backend:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.readme_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
@@ -50,6 +70,8 @@ jobs:
           python scripts/check_wheel.py /tmp/zevo-wheel
 
   frontend:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.readme_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
