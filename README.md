@@ -17,12 +17,13 @@
   <a href="#quick-start">Quick Start</a> ·
   <a href="https://zevoai.dev/docs">User Manual</a> ·
   <a href="https://zevoai.dev">Website</a> ·
-  <a href="https://console.zevoai.dev">Platform</a> ·
-  <a href="https://github.com/Zesearch/Zevo">GitHub</a>
+  <a href="https://console.zevoai.dev">Platform</a>
 </h3>
 
 ## Changelog
 
+- **12/2026** — Released the [first version of the Zevo paper](https://arxiv.org/abs/2612.22933v1) on arXiv.
+- **12/2026** — The [Zevo online platform](https://console.zevoai.dev) will open to the public soon.
 - **09/2026** — Released [Zevo v0.1.0-preview](https://github.com/Zesearch/Zevo/releases/tag/v0.1.0-preview) with the [User Manual](https://zevoai.dev/docs/).
 - **08/2026** — Released the [Zevo project website](https://zevoai.dev).
 
