@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="figs/zevo-paper-title.svg" alt="From Zero to Evolved: Autonomous Model Development for Self-Improvement with Zevo" width="100%">
+<a><img src="figs/zevo-paper-title.svg" alt="From Zero to Evolved: Autonomous Model Development for Self-Improvement with Zevo" width="100%"></a>
 <h3 style="margin-top: 0.25rem;">
   Haoyan Yang · Sai Akhil Kogilathota · Xiang Li<br>
   Solha Park · Tianming Sha · Jiawei Zhou
