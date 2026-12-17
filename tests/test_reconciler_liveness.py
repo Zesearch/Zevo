@@ -1193,6 +1193,14 @@ async def test_released_job_does_not_hide_abandoned_activation(session, monkeypa
     session.add(job)
     await session.commit()
     assert await _sweep_stuck_tickets(session, CUTOFF) == 1
+    ticket = await session.get(Ticket, "infer-abandoned")
+    if scenario == "collect":
+        assert ticket.status == "repairing"
+        assert job.meta["execution_repair"]["action"] == "collect"
+        assert (await session.get(HeartbeatRun, "hb-collect")).finished_at is not None
+        assert await _sweep_stuck_tickets(session, CUTOFF) == 0
+    else:
+        assert ticket.status == "failed" and ticket.repair_route == "orchestrator"
 
 
 @pytest.mark.asyncio

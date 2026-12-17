@@ -34,7 +34,8 @@ TERMINAL = SUCCESS | {"failed", "cancelled", "skipped"}
 
 
 def batches(run: Run) -> list[Batch]:
-    return (getattr(run, "lifecycle", None) or {}).get(KEY, [])
+    from zevo.engine.run.measurement_storage import read_batches
+    return read_batches(run)
 
 
 def pending(run: Run, lane: str | None = None) -> Batch | None:
@@ -44,6 +45,9 @@ def pending(run: Run, lane: str | None = None) -> Batch | None:
 
 
 def replay_ids(batch: Batch) -> set[str]:
+    from zevo.engine.run.measurement_storage import StoredBatch
+    if isinstance(batch, StoredBatch):
+        batch = batch.index
     return {v for item in batch.get("cohort", []) for v in
             (item.get("inference_id"), item.get("evaluation_id")) if v}
 
@@ -123,8 +127,11 @@ def active_attempt(run: Run, ticket_id: str) -> dict:
 
 def progress_attempts(run: Run, ticket_id: str) -> list[dict]:
     """Display scopes survive publication without reactivating completed work."""
+    from zevo.engine.run.measurement_storage import StoredBatch
     result = []
     for batch in batches(run):
+        if isinstance(batch, StoredBatch):
+            batch = batch.index
         for item in batch["cohort"]:
             for kind in ("inference", "evaluation"):
                 if item.get(f"{kind}_id") != ticket_id:
@@ -202,10 +209,13 @@ def enlarged_config(config: InferenceRunConfig, pins: dict) -> InferenceRunConfi
 
 
 def _store(run: Run, batch: Batch) -> None:
-    items = deepcopy(batches(run))
-    items = [deepcopy(batch) if b["id"] == batch["id"] else b for b in items]
+    from zevo.engine.run.measurement_storage import compact_history, store_batch
+    compact_history(run)
+    stored = store_batch(run, batch)
+    items = list((run.lifecycle or {}).get(KEY, []))
+    items = [stored if b["id"] == batch["id"] else b for b in items]
     if not any(b["id"] == batch["id"] for b in items):
-        items.append(deepcopy(batch))
+        items.append(stored)
     run.lifecycle = {**(run.lifecycle or {}), KEY: items}
 
 
@@ -1141,7 +1151,10 @@ def matching_rejected_trial(run: Run, batch: Batch, item: dict, name: str) -> di
 
 def has_generation_report(run: Run, ticket: Ticket) -> bool:
     """Check availability without loading configs or copying diagnostic samples."""
+    from zevo.engine.run.measurement_storage import StoredBatch
     batch = next((b for b in reversed(batches(run)) if ticket.id in replay_ids(b)), None)
+    if isinstance(batch, StoredBatch):
+        batch = batch.index
     if batch is not None:
         item = next(i for i in batch.get("cohort", [])
                     if ticket.id in (i.get("inference_id"), i.get("evaluation_id")))

@@ -1269,6 +1269,7 @@ async def _sweep_stuck_tickets(
     )).scalars().all()
 
     swept: list[Ticket] = []
+    recovered = 0
     for tk in running:
         # A specialist paused by a Run instruction is intentionally silent.
         # The scheduler process still owns its stopped subprocess and resumes
@@ -1374,8 +1375,22 @@ async def _sweep_stuck_tickets(
                 .with_for_update().execution_options(populate_existing=True))).scalar_one()
             if tk.status != "running":
                 continue
+            # The database can be unavailable even to the runner's failure
+            # handler. Close its activation and recover only collection of an
+            # already completed workload; never infer permission to resubmit.
+            if latest_hb is not None:
+                latest_hb.finished_at = latest_hb.finished_at or datetime.now(timezone.utc)
+                latest_hb.exit_code = latest_hb.exit_code or 1
+                latest_hb.error_message = reason
+                from zevo.engine.run.activation_failure import recover_completed_collection
+                run = await session.get(Run, tk.run_id)
+                if await recover_completed_collection(session, run, tk, latest_hb):
+                    recovered += 1
+                    continue
             tk.status = "failed"
             tk.error_message = reason
+            tk.repair_route = ("orchestrator" if tk.lane == "optimization"
+                               and tk.agent_id != "orchestrator" else "terminal")
             if not tk.summary:
                 tk.summary = "reconciler: runner gone"
             swept.append(tk)
@@ -1395,7 +1410,7 @@ async def _sweep_stuck_tickets(
             await cancel_run_remote_jobs(session, swept)
         except Exception as e:
             log.warning("%s remote-job reap after sweep failed: %s", _RECONCILER_TAG, e)
-    return len(swept)
+    return len(swept) + recovered
 
 
 async def _reactivate_stuck_repairing_tickets(
