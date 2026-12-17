@@ -568,3 +568,67 @@ async def test_rows_fallback_preserves_code_answer_sidecars(
         row = next(csv.DictReader(handle))
     assert row["private_tests"].startswith(prefix)
     assert json.loads(resolve_code_answer(row["private_tests"])) == hidden
+
+
+@pytest.mark.parametrize("hub_id", ["custom/large-tests", "livecodebench/code_generation_lite"])
+def test_parquet_batching_uses_uncompressed_size_and_closes_shards(
+    tmp_path: Path, monkeypatch, hub_id: str,
+) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import zevo.engine.remote_datasets as remote
+
+    # Identical compressed file size can conceal very different decoded sizes.
+    # Repeated large text compresses well, but still needs small decode batches.
+    paths = []
+    expected = []
+    for index, text in enumerate(["small", "x" * 100_000]):
+        path = tmp_path / f"{index}.parquet"
+        rows = [{"id": f"{index}-{i}", "prompt": text} for i in range(12)]
+        pq.write_table(pa.Table.from_pylist(rows), path,
+                       compression="gzip", use_dictionary=False, row_group_size=12)
+        paths.append(path)
+        expected.extend(rows)
+    monkeypatch.setattr(remote, "_PARQUET_BATCH_MEMORY_BYTES", 1024 * 1024)
+    original = pq.ParquetFile
+    active = set()
+    batches = []
+
+    class Reader:
+        def __init__(self, path, **kwargs):
+            assert not active, "previous shard must close before opening the next"
+            assert kwargs["pre_buffer"] is False
+            self.inner = original(path, **kwargs)
+            self.path = path
+            active.add(self)
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            self.inner.close()
+            active.remove(self)
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+        def iter_batches(self, **kwargs):
+            assert kwargs["use_threads"] is False
+            batches.append((self.path, kwargs["batch_size"]))
+            return self.inner.iter_batches(**kwargs)
+
+    monkeypatch.setattr(pq, "ParquetFile", Reader)
+    path, columns, count = remote._write_parquet_csv(
+        shard_paths=paths, out_dir=str(tmp_path / "out"), limit=0, hub_id=hub_id,
+    )
+    assert not active
+    assert batches[0][1] == 12  # Small rows batch even for a known code dataset.
+    assert 1 < batches[1][1] < 12  # Large rows need smaller, not always single-row batches.
+    assert count == 24 and columns == ["id", "prompt"]
+    with Path(path).open(newline="") as handle:
+        assert list(csv.DictReader(handle)) == expected
+
+
+def test_parquet_batch_budget_handles_single_oversized_row():
+    from types import SimpleNamespace
+    import zevo.engine.remote_datasets as remote
+
+    assert remote._parquet_batch_rows(SimpleNamespace(
+        num_rows=1, total_byte_size=128 * 1024 * 1024,
+    )) == 1
