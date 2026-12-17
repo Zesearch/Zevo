@@ -50,6 +50,59 @@ async def test_unhandled_failure_only_closes_its_own_active_heartbeat(tmp_path, 
 
 
 @pytest.mark.asyncio
+async def test_failure_persistence_waits_for_database_recovery(monkeypatch):
+    from unittest.mock import AsyncMock
+    from sqlalchemy.exc import DBAPIError
+    import zevo.engine.run.activation_failure as failure
+    database_down = DBAPIError("", {}, RuntimeError("database system is in recovery mode"))
+    persist = AsyncMock(side_effect=[database_down, database_down, None])
+    sleep = AsyncMock()
+    monkeypatch.setattr(failure, "persist_activation_failure", persist)
+    monkeypatch.setattr(failure.asyncio, "sleep", sleep)
+    await failure.persist_failure_with_retry(None, ("t", "h"), RuntimeError("registration interrupted"))
+    assert persist.await_count == 3
+    assert [call.args[0] for call in sleep.await_args_list] == [2, 5]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["complete", "failed", "superseded", "limit", "cancelled"])
+async def test_completed_collect_recovers_without_resubmission(tmp_path, mode):
+    from zevo.db import InfraInstance
+    from zevo.engine.run.repair_progress import collect_repair_authorized, execution_retry_authorized
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/collect.db")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as db:
+        db.add_all([
+            Run(id="run", metric="accuracy", status="cancelled" if mode == "cancelled" else "running"),
+            Ticket(id="ticket", run_id="run", agent_id="train", lane="optimization", status="running"),
+            HeartbeatRun(id="hb", ticket_id="ticket", agent_id="train", driver="test", model="test",
+                         activation_phase="collect"),
+            InfraInstance(id="job", run_id="run", ticket_id="ticket", provider="cluster", instance_id="250409",
+                meta={"resource_request": True, "execution_attempt": 6,
+                      "scheduler_state": "FAILED" if mode == "failed" else "COMPLETED",
+                      "superseded_by_instruction_id": "instruction" if mode == "superseded" else "",
+                      "collection_recoveries": 3 if mode == "limit" else 0}),
+        ])
+        await db.commit()
+    await persist_activation_failure(factory, ("ticket", "hb"), RuntimeError("database disconnected"))
+    await persist_activation_failure(factory, ("ticket", "hb"), RuntimeError("database disconnected"))
+    async with factory() as db:
+        job = await db.get(InfraInstance, "job")
+        ticket = await db.get(Ticket, "ticket")
+        assert collect_repair_authorized(job.meta) == (mode == "complete")
+        assert not execution_retry_authorized(job.meta)
+        if mode == "complete":
+            assert ticket.status == "repairing" and ticket.repair_attempts == 1
+            assert job.meta["execution_attempt"] == 6 and job.meta["collection_recoveries"] == 1
+            wakes = (await db.scalars(select(AgentWakeupRequest))).all()
+            assert len(wakes) == 1
+        assert (await db.get(HeartbeatRun, "hb")).finished_at is not None
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('agent,driver,lane,attempts,run_status,expected_route,retry', [
     ('data', 'test', 'optimization', 19, 'running', 'self', True),
     ('data', 'test', 'optimization', 20, 'running', 'orchestrator', False),
