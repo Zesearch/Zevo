@@ -623,6 +623,26 @@ async def _download_parquet_shard(
     )
 
 
+# Budget for estimated Arrow buffers plus Python/CSV conversion overhead.
+# Parquet metadata is an estimate, not a hard process-memory limit: one value
+# or a dictionary/data page can itself exceed this budget.
+_PARQUET_BATCH_MEMORY_BYTES = 64 * 1024 * 1024
+_PARQUET_CONVERSION_FACTOR = 4
+_PARQUET_MAX_BATCH_ROWS = 1024
+
+
+def _parquet_batch_rows(row_group) -> int:
+    rows = int(row_group.num_rows)
+    if rows <= 0:
+        return 1
+    bytes_per_row = max(1, (int(row_group.total_byte_size) + rows - 1) // rows)
+    return max(1, min(
+        _PARQUET_MAX_BATCH_ROWS,
+        rows,
+        _PARQUET_BATCH_MEMORY_BYTES // (bytes_per_row * _PARQUET_CONVERSION_FACTOR),
+    ))
+
+
 def _write_parquet_csv(
     *, shard_paths: list[Path], out_dir: str, limit: int, hub_id: str,
     answer_scope: Literal["test", "validation"] = "test",
@@ -635,17 +655,15 @@ def _write_parquet_csv(
     except ImportError as exc:  # pragma: no cover - required project dependency
         raise _ParquetUnavailable("pyarrow is unavailable") from exc
 
-    readers = []
     columns: list[str] = []
     total_rows = 0
     try:
         for path in shard_paths:
-            reader = pq.ParquetFile(path)
-            readers.append(reader)
-            total_rows += int(reader.metadata.num_rows)
-            for name in reader.schema_arrow.names:
-                if name not in columns:
-                    columns.append(name)
+            with pq.ParquetFile(path, pre_buffer=False) as reader:
+                total_rows += int(reader.metadata.num_rows)
+                for name in reader.schema_arrow.names:
+                    if name not in columns:
+                        columns.append(name)
     except Exception as exc:
         raise _ParquetUnavailable(f"cannot read converted Parquet: {exc}") from exc
 
@@ -676,41 +694,53 @@ def _write_parquet_csv(
                 handle, fieldnames=columns, extrasaction="ignore",
             )
             writer.writeheader()
-            for reader in readers:
-                for batch in reader.iter_batches(
-                    batch_size=1
-                    if adapter in {"livecodebench", "code_contests"} else 1024,
-                ):
-                    # Avoid StringScalar.as_py() for LiveCodeBench's enormous
-                    # private payload. Its Arrow UTF-8 buffer can be hashed and
-                    # compressed directly, without a second full-size string.
-                    if adapter == "livecodebench" and "private_test_cases" in batch.schema.names:
-                        rows = []
-                        for row_index in range(batch.num_rows):
-                            row = {}
-                            for column_index, name in enumerate(batch.schema.names):
-                                scalar = batch.column(column_index)[row_index]
-                                if name == "private_test_cases" and scalar.is_valid:
-                                    buffer = scalar.as_buffer()
-                                    row[name] = (
-                                        store_code_answer_buffer(buffer, scope=answer_scope)
-                                        if buffer.size else ""
-                                    )
-                                else:
-                                    row[name] = scalar.as_py()
-                            rows.append(row)
-                    else:
-                        rows = batch.to_pylist()
-                    for row in rows:
-                        row = externalize_code_answers(
-                            adapter, row, scope=answer_scope,
+            for shard_path in shard_paths:
+                # Keep only one reader alive and avoid prefetching whole shards.
+                with pq.ParquetFile(shard_path, pre_buffer=False) as reader:
+                    for group_index in range(reader.metadata.num_row_groups):
+                        group = reader.metadata.row_group(group_index)
+                        batch_rows = min(_parquet_batch_rows(group), requested - written)
+                        batches = reader.iter_batches(
+                            batch_size=batch_rows, row_groups=[group_index],
+                            use_threads=False,
                         )
-                        writer.writerow({c: _cell(row.get(c)) for c in columns})
-                        written += 1
+                        try:
+                            for batch in batches:
+                                try:
+                                    # Convert only the current row to Python; a whole
+                                    # batch.to_pylist() would duplicate large buffers.
+                                    for row_index in range(batch.num_rows):
+                                        row = {}
+                                        for column_index, name in enumerate(batch.schema.names):
+                                            scalar = batch.column(column_index)[row_index]
+                                            if (adapter == "livecodebench"
+                                                    and name == "private_test_cases"
+                                                    and scalar.is_valid):
+                                                buffer = scalar.as_buffer()
+                                                row[name] = (
+                                                    store_code_answer_buffer(buffer, scope=answer_scope)
+                                                    if buffer.size else ""
+                                                )
+                                                del buffer
+                                            else:
+                                                row[name] = scalar.as_py()
+                                            del scalar
+                                        row = externalize_code_answers(
+                                            adapter, row, scope=answer_scope,
+                                        )
+                                        writer.writerow({c: _cell(row.get(c)) for c in columns})
+                                        del row
+                                        written += 1
+                                        if written >= requested:
+                                            break
+                                finally:
+                                    del batch
+                                if written >= requested:
+                                    break
+                        finally:
+                            batches.close()
                         if written >= requested:
                             break
-                    if written >= requested:
-                        break
                 if written >= requested:
                     break
         os.replace(temporary, path)
