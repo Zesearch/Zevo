@@ -7,13 +7,13 @@
 </div>
 
 <p align="center">
-  <a href="https://arxiv.org/abs/2612.22933">📄&nbsp;Paper</a>&ensp;
-  <a href="https://zevoai.dev/">🌐&nbsp;Website</a>&ensp;
-  <a href="https://console.zevoai.dev/">🖥️&nbsp;Platform</a>&ensp;
-  <a href="https://huggingface.co/collections/Zesearch/zevo">🤗&nbsp;Models</a>&ensp;
-  <a href="https://zevoai.dev/results/">📊&nbsp;Evaluation</a>&ensp;
-  <a href="https://zevoai.dev/docs/">📖&nbsp;User&nbsp;Manual</a>&ensp;
-  <a href="https://drive.google.com/file/d/144gsnWVcNxocS2kdkB10TosGteA9R5wm/view?usp=share_link">📽️&nbsp;Slides</a>
+  <img align="texttop" src="figs/icons/arxiv.svg" width="40" alt="">&nbsp;<a href="https://arxiv.org/pdf/2612.22933">Paper</a>&ensp;
+  🌐&nbsp;<a href="https://zevoai.dev/">Website</a>&ensp;
+  <img align="texttop" src="figs/icons/zevo.svg" width="19" alt="">&nbsp;<a href="https://console.zevoai.dev/">Platform</a>&ensp;
+  <img align="texttop" src="figs/icons/huggingface.svg" width="19" alt="">&nbsp;<a href="https://huggingface.co/collections/Zesearch/zevo">Models</a>&ensp;
+  <img align="texttop" src="figs/icons/evaluation.svg" width="19" alt="">&nbsp;<a href="https://zevoai.dev/results/">Evaluation</a>&ensp;
+  📖&nbsp;<a href="https://zevoai.dev/docs/">User&nbsp;Manual</a>&ensp;
+  📽️&nbsp;<a href="https://drive.google.com/file/d/144gsnWVcNxocS2kdkB10TosGteA9R5wm/view?usp=share_link">Slides</a>
 </p>
 
 ## News
@@ -30,12 +30,12 @@
   - [OLMo 32B instruction tuning](#olmo-32b-instruction-tuning)
   - [Results across 14 runs](#results-across-14-runs)
   - [From objective to model](#from-objective-to-model)
-- [Zevo Demo](#zevo-demo)
 - [Agentic Workflow](#agentic-workflow)
+- [Zevo Demo](#zevo-demo)
+- [Interfaces](#interfaces)
 - [Two Dimensions of Control](#two-dimensions-of-control)
   - [Workflow Modes](#workflow-modes)
   - [Levels of Training Autonomy](#levels-of-training-autonomy)
-- [Interfaces](#interfaces)
 - [Quick Start](#quick-start)
 - [Citation](#citation)
 - [Team](#team)
@@ -81,12 +81,6 @@ In a human-led workflow, researchers select data, configure training, and use ev
 - ♻️ **Resilient**
   - Zevo uses schema, artifact, and heuristic checks to detect failures, automatically repairs recoverable issues, and safely resumes the workflow.
 
-## Zevo Demo
-
-▶️ Click the following image to watch the demo video.
-
-[![Zevo demo](figs/demo-poster.jpg)](https://huggingface.co/datasets/VolleySai/zevo-assets/resolve/main/my-demo.mp4)
-
 ## Agentic Workflow
 
 ![Zevo agentic architecture](figs/architecture.gif)
@@ -101,6 +95,26 @@ The specialized agents include:
 - **Inference** — Generates structured predictions using the trained model.
 - **Evaluation** — Measures validation and held-out test performance deterministically from the generated predictions.
 - **Registry** — Records the champion model selected by validation performance and preserves its lineage.
+
+## Zevo Demo
+
+▶️ Click the following image to watch the demo video.
+
+[![Zevo demo](figs/demo-poster.jpg)](https://huggingface.co/datasets/VolleySai/zevo-assets/resolve/main/my-demo.mp4)
+
+## Interfaces
+
+Zevo supports both a CLI and Web UI for launching, monitoring, and inspecting the complete improvement loop.
+
+<p align="center">
+  <img src="figs/cli.png" alt="Zevo CLI" width="47%">
+  &nbsp;&nbsp;&nbsp;
+  <img src="figs/ui.png" alt="Zevo Web UI" width="47%">
+  <br><br>
+  <strong>Zevo CLI</strong>
+  &emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;
+  <strong>Zevo Web UI</strong>
+</p>
 
 ## Two Dimensions of Control
 
@@ -190,20 +204,6 @@ The table shows a common progression. Among training data, training method, and 
     </tr>
   </tbody>
 </table>
-
-## Interfaces
-
-Zevo supports both a CLI and Web UI for launching, monitoring, and inspecting the complete improvement loop.
-
-<p align="center">
-  <img src="figs/cli.png" alt="Zevo CLI" width="47%">
-  &nbsp;&nbsp;&nbsp;
-  <img src="figs/ui.png" alt="Zevo Web UI" width="47%">
-  <br><br>
-  <strong>Zevo CLI</strong>
-  &emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;
-  <strong>Zevo Web UI</strong>
-</p>
 
 ## Quick Start
 
