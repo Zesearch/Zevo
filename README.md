@@ -1,31 +1,39 @@
 <div align="center">
 
 <a name="paper-title"><img src="figs/zevo-paper-title.svg" alt="From Zero to Evolved: Autonomous Model Development for Self-Improvement with Zevo" width="100%"></a>
-<h3 style="margin-top: 0.25rem;">
-  Haoyan Yang · Sai Akhil Kogilathota · Xiang Li<br>
-  Solha Park · Tianming Sha · Jiawei Zhou
-  <br><br>
-  Zesearch NLP Lab, Stony Brook University
-</h3>
+
+<a href="https://zevoai.dev"><img src="figs/intro.gif" alt="Zevo wordmark with three orange dots orbiting the letters" width="100%"></a>
 
 </div>
 
-[![Zevo introduction](figs/intro.png)](https://zevoai.dev)
-
 <h3 align="center">
-  <a href="https://arxiv.org/abs/2612.22933">Paper</a> ·
-  <a href="#quick-start">Quick Start</a> ·
-  <a href="https://zevoai.dev/docs">User Manual</a> ·
-  <a href="https://zevoai.dev">Website</a> ·
-  <a href="https://console.zevoai.dev">Platform</a>
+  <a href="https://arxiv.org/abs/2612.22933">📄&nbsp;Paper</a> ·
+  <a href="https://zevoai.dev/">🌐&nbsp;Website</a> ·
+  <a href="https://console.zevoai.dev/">🖥️&nbsp;Platform</a> ·
+  <a href="https://zevoai.dev/results/">📊&nbsp;Evaluation</a> ·
+  <a href="https://zevoai.dev/docs/">📖&nbsp;User&nbsp;Manual</a> ·
+  <a href="https://drive.google.com/file/d/144gsnWVcNxocS2kdkB10TosGteA9R5wm/view?usp=share_link">📽️&nbsp;Slides</a>
 </h3>
 
-## Changelog
+## News
 
 - **12/2026** — Released the [first version of the Zevo paper](https://arxiv.org/abs/2612.22933v1) on arXiv.
 - **12/2026** — The [Zevo online platform](https://console.zevoai.dev) will open to the public soon.
 - **09/2026** — Released [Zevo v0.1.0-preview](https://github.com/Zesearch/Zevo/releases/tag/v0.1.0-preview) with the [User Manual](https://zevoai.dev/docs/).
 - **08/2026** — Released the [Zevo project website](https://zevoai.dev).
+
+## Table of Contents
+
+- [Zevo Demo](#zevo-demo)
+- [Overview](#overview)
+- [Agentic Workflow](#agentic-workflow)
+- [Two Dimensions of Control](#two-dimensions-of-control)
+  - [Workflow Modes](#workflow-modes)
+  - [Levels of Training Autonomy](#levels-of-training-autonomy)
+- [Interfaces](#interfaces)
+- [Quick Start](#quick-start)
+- [Citation](#citation)
+- [Team](#team)
 
 ## Zevo Demo
 
@@ -73,62 +81,91 @@ The specialized agents include:
 - **Evaluation** — Measures validation and held-out test performance deterministically from the generated predictions.
 - **Registry** — Records the champion model selected by validation performance and preserves its lineage.
 
-## Level of Control
+## Two Dimensions of Control
 
-Both dimensions describe how much control the user delegates to Zevo, but at different layers. System control modes govern workflow-level control, including evaluation setup, agent configuration, and whether Zevo runs the complete loop. Training autonomy levels govern optimization-level control, including whether Zevo can choose the training data, model, and method. Any end-to-end mode can be paired with L1 to L4.
+Workflow modes define how a run is carried out. Training autonomy defines which training decisions Zevo makes. Each full-loop mode (M2–M4) can be paired with any training autonomy level.
 
-### System Control Modes
-
-**From M1 to M4, higher modes delegate more workflow-level control to Zevo.**
-
-| Mode | End-to-End Workflow | Zevo Creates Evaluation | Unconstrained Agents |
-|---|:---:|:---:|:---:|
-| **M1 · Single Stage**<br>The user sends one focused task to one specialized agent. | ✕ | ✕ | ✕ |
-| **M2 · Customized**<br>The user provides the evaluation and adds constraints to selected agents. Zevo runs the complete workflow. | ✓ | ✕ | ✕ |
-| **M3 · Standard**<br>The user provides the evaluation. Zevo runs the complete workflow. | ✓ | ✕ | ✓ |
-| **M4 · Auto**<br>Zevo creates the evaluation and runs the complete workflow. | ✓ | ✓ | ✓ |
-
-### Training Autonomy Levels
-
-**From L1 to L4, higher levels delegate more optimization-level control to Zevo.**
-
-The level counts user-specified choices among training data, base model, and training method: **L1 = all 3, L2 = any 2, L3 = any 1, L4 = none**. Zevo chooses the remaining decisions.
-
-The table below shows common examples, not required combinations.
+### Workflow Modes
 
 <table width="100%">
   <thead>
     <tr>
-      <th align="left" width="55%">Level</th>
-      <th align="center" width="15%">Training Data</th>
-      <th align="center" width="15%">Training Model</th>
-      <th align="center" width="15%">Training Method</th>
+      <th width="552" align="left">Mode</th>
+      <th width="216" align="center">Workflow Loop</th>
+      <th width="216" align="center">Manual hyperparameters</th>
+      <th width="216" align="center">Auto evaluation setup</th>
     </tr>
   </thead>
   <tbody>
     <tr>
-      <td><strong>L1 · Entry Autonomous</strong><br>Zevo iterates within the given data, model, and method.</td>
-      <td align="center"><strong>User</strong></td>
-      <td align="center"><strong>User</strong></td>
-      <td align="center"><strong>User</strong></td>
+      <td align="left"><strong>M1 · Single Stage</strong><br>Run one specialist task.</td>
+      <td align="center">✕</td>
+      <td align="center">✓</td>
+      <td align="center">✕</td>
     </tr>
     <tr>
-      <td><strong>L2 · Constraint Autonomous</strong><br>Zevo collects and even creates the training data.</td>
-      <td align="center"><strong>Zevo</strong></td>
-      <td align="center"><strong>User</strong></td>
-      <td align="center"><strong>User</strong></td>
+      <td align="left"><strong>M2 · Customized</strong><br>Set evaluation and execution options.</td>
+      <td align="center">✓</td>
+      <td align="center">✓</td>
+      <td align="center">✕</td>
     </tr>
     <tr>
-      <td><strong>L3 · Partially Autonomous</strong><br>Zevo picks the training method as well.</td>
-      <td align="center"><strong>Zevo</strong></td>
-      <td align="center"><strong>User</strong></td>
-      <td align="center"><strong>Zevo</strong></td>
+      <td align="left"><strong>M3 · Standard</strong><br>Set evaluation. Zevo manages execution.</td>
+      <td align="center">✓</td>
+      <td align="center">✕</td>
+      <td align="center">✕</td>
     </tr>
     <tr>
-      <td><strong>L4 · Fully Autonomous</strong><br>Zevo decides everything from the objective alone.</td>
-      <td align="center"><strong>Zevo</strong></td>
-      <td align="center"><strong>Zevo</strong></td>
-      <td align="center"><strong>Zevo</strong></td>
+      <td align="left"><strong>M4 · Auto</strong><br>Zevo sets up evaluation and runs the loop.</td>
+      <td align="center">✓</td>
+      <td align="center">✕</td>
+      <td align="center">✓</td>
+    </tr>
+  </tbody>
+</table>
+
+### Levels of Training Autonomy
+
+The table shows a common progression. Among training data, training method, and starting model, the user specifies all three at L1, any two at L2, any one at L3, and none at L4.
+
+<table width="100%">
+  <thead>
+    <tr>
+      <th width="480" align="left">Level</th>
+      <th width="180" align="center">Execution</th>
+      <th width="180" align="center">Training data</th>
+      <th width="180" align="center">Training method</th>
+      <th width="180" align="center">Starting model</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td align="left"><strong>L1 · Entry Autonomous</strong><br>Zevo tunes execution settings.</td>
+      <td align="center">Zevo</td>
+      <td align="center">User</td>
+      <td align="center">User</td>
+      <td align="center">User</td>
+    </tr>
+    <tr>
+      <td align="left"><strong>L2 · Constraint Autonomous</strong><br>Zevo also selects the training data.</td>
+      <td align="center">Zevo</td>
+      <td align="center">Zevo</td>
+      <td align="center">User</td>
+      <td align="center">User</td>
+    </tr>
+    <tr>
+      <td align="left"><strong>L3 · Partially Autonomous</strong><br>Zevo also chooses the training method.</td>
+      <td align="center">Zevo</td>
+      <td align="center">Zevo</td>
+      <td align="center">Zevo</td>
+      <td align="center">User</td>
+    </tr>
+    <tr>
+      <td align="left"><strong>L4 · Fully Autonomous</strong><br>Zevo also selects the starting model.</td>
+      <td align="center">Zevo</td>
+      <td align="center">Zevo</td>
+      <td align="center">Zevo</td>
+      <td align="center">Zevo</td>
     </tr>
   </tbody>
 </table>
