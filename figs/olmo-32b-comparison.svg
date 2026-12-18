@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 184" role="img" aria-labelledby="title desc">
+  <title id="title">OLMo 32B instruction tuning</title>
+  <desc id="desc">Both runs start from OLMo-3-1125-32B at 27.17%. Ai2’s human experts reach 48.37% and the fully automated Zevo run reaches 48.18% across 16 held-out benchmarks.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .team { font-size: 22px; font-weight: 700; }
+    .model { font-size: 17px; fill: #000; }
+    .score { font-size: 45px; font-weight: 700; }
+    .start { font-size: 29px; font-weight: 500; fill: #647180; }
+    .metric { font-size: 17px; fill: #465361; }
+  </style>
+  <rect width="960" height="184" rx="12" fill="#faf9f6"/>
+  <g text-anchor="middle">
+    <rect x="12" y="12" width="462" height="126" rx="10" fill="#fff" stroke="#e0dbd3"/>
+    <text class="model" x="243" y="42">OLMo-3-1125-32B → OLMo-3.1-32B-Instruct-SFT</text>
+    <text class="team" x="243" y="72" fill="#a84c20">Ai2<tspan font-size="16" font-weight="500"> · Human experts</tspan></text>
+    <text class="score" x="243" y="119" fill="#a84c20"><tspan class="start">27.17% → </tspan>48.37%</text>
+    <rect x="486" y="12" width="462" height="126" rx="10" fill="#fff" stroke="#d4dedc"/>
+    <text class="model" x="717" y="42">OLMo-3-1125-32B → Zevo 32B Instruct</text>
+    <text class="team" x="717" y="72" fill="#176d70">Zevo<tspan font-size="16" font-weight="500"> · Fully automated</tspan></text>
+    <text class="score" x="717" y="119" fill="#176d70"><tspan class="start">27.17% → </tspan>48.18%</text>
+    <text class="metric" x="480" y="166">Average held-out test score across 16 benchmarks</text>
+  </g>
+</svg>

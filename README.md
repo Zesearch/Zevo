@@ -6,17 +6,19 @@
 
 </div>
 
-<h3 align="center">
-  <a href="https://arxiv.org/abs/2612.22933">📄&nbsp;Paper</a> ·
-  <a href="https://zevoai.dev/">🌐&nbsp;Website</a> ·
-  <a href="https://console.zevoai.dev/">🖥️&nbsp;Platform</a> ·
-  <a href="https://zevoai.dev/results/">📊&nbsp;Evaluation</a> ·
-  <a href="https://zevoai.dev/docs/">📖&nbsp;User&nbsp;Manual</a> ·
+<p align="center">
+  <a href="https://arxiv.org/abs/2612.22933">📄&nbsp;Paper</a>&ensp;
+  <a href="https://zevoai.dev/">🌐&nbsp;Website</a>&ensp;
+  <a href="https://console.zevoai.dev/">🖥️&nbsp;Platform</a>&ensp;
+  <a href="https://huggingface.co/collections/Zesearch/zevo">🤗&nbsp;Models</a>&ensp;
+  <a href="https://zevoai.dev/results/">📊&nbsp;Evaluation</a>&ensp;
+  <a href="https://zevoai.dev/docs/">📖&nbsp;User&nbsp;Manual</a>&ensp;
   <a href="https://drive.google.com/file/d/144gsnWVcNxocS2kdkB10TosGteA9R5wm/view?usp=share_link">📽️&nbsp;Slides</a>
-</h3>
+</p>
 
 ## News
 
+- **12/2026** — Gave a talk about Zevo at the [Empire AI Research Symposium](https://empireai.freshdesk.com/support/solutions/articles/157000378387-inaugural-empire-ai-research-symposium). \[[Slides](https://drive.google.com/file/d/144gsnWVcNxocS2kdkB10TosGteA9R5wm/view?usp=share_link)\]
 - **12/2026** — Released the [first version of the Zevo paper](https://arxiv.org/abs/2612.22933v1) on arXiv.
 - **12/2026** — The [Zevo online platform](https://console.zevoai.dev) will open to the public soon.
 - **09/2026** — Released [Zevo v0.1.0-preview](https://github.com/Zesearch/Zevo/releases/tag/v0.1.0-preview) with the [User Manual](https://zevoai.dev/docs/).
@@ -24,8 +26,11 @@
 
 ## Table of Contents
 
-- [Zevo Demo](#zevo-demo)
 - [Overview](#overview)
+  - [OLMo 32B instruction tuning](#olmo-32b-instruction-tuning)
+  - [Results across 14 runs](#results-across-14-runs)
+  - [From objective to model](#from-objective-to-model)
+- [Zevo Demo](#zevo-demo)
 - [Agentic Workflow](#agentic-workflow)
 - [Two Dimensions of Control](#two-dimensions-of-control)
   - [Workflow Modes](#workflow-modes)
@@ -35,15 +40,25 @@
 - [Citation](#citation)
 - [Team](#team)
 
-## Zevo Demo
-
-▶️ Click the following image to watch the demo video.
-
-[![Zevo demo](figs/demo-poster.jpg)](https://huggingface.co/datasets/VolleySai/zevo-assets/resolve/main/my-demo.mp4)
-
 ## Overview
 
 Zevo is a self-improving system that uses multi-agent collaboration to autonomously evolve language models toward a user-defined objective.
+
+### OLMo 32B instruction tuning
+
+Zevo’s average score across 16 held-out benchmarks was very close to that of Ai2’s human-trained model.
+
+![Starting from OLMo-3-1125-32B at 27.17%, Ai2’s human experts reach 48.37% and the fully automated Zevo 32B Instruct reaches 48.18% across 16 held-out benchmarks.](figs/olmo-32b-comparison.svg)
+
+### Results across 14 runs
+
+The upper panels compare held-out scores with starting models and human-trained references across instruction tuning, math, medicine, and law. The lower panels show how Zevo evaluates improvements and how researchers can inspect a run.
+
+![Figure 1 from the Zevo paper, summarizing results across instruction tuning, math, medicine, and law, alongside the evaluation framework and platform](figs/paper-figure-1.png)
+
+### From objective to model
+
+In a human-led workflow, researchers select data, configure training, and use evaluation results to plan the next experiment. With Zevo, researchers specify the objective and can delegate this loop to the system.
 
 ![Human-led model training compared with Zevo](figs/human-vs-zevo.png)
 
@@ -65,6 +80,12 @@ Zevo is a self-improving system that uses multi-agent collaboration to autonomou
   - Zevo records every decision, configuration, dataset, model, prediction, score, log, and artifact.
 - ♻️ **Resilient**
   - Zevo uses schema, artifact, and heuristic checks to detect failures, automatically repairs recoverable issues, and safely resumes the workflow.
+
+## Zevo Demo
+
+▶️ Click the following image to watch the demo video.
+
+[![Zevo demo](figs/demo-poster.jpg)](https://huggingface.co/datasets/VolleySai/zevo-assets/resolve/main/my-demo.mp4)
 
 ## Agentic Workflow
 
