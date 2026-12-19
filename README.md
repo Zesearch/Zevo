@@ -12,8 +12,9 @@
   <img align="texttop" src="figs/icons/zevo.svg" width="19" alt="">&nbsp;<a href="https://console.zevoai.dev/">Platform</a>&ensp;
   <img align="texttop" src="figs/icons/huggingface.svg" width="19" alt="">&nbsp;<a href="https://huggingface.co/collections/Zesearch/zevo">Models</a>&ensp;
   <img align="texttop" src="figs/icons/evaluation.svg" width="19" alt="">&nbsp;<a href="https://zevoai.dev/results/">Evaluation</a>&ensp;
-  📖&nbsp;<a href="https://zevoai.dev/docs/">User&nbsp;Manual</a>&ensp;
-  📽️&nbsp;<a href="https://drive.google.com/file/d/144gsnWVcNxocS2kdkB10TosGteA9R5wm/view?usp=share_link">Slides</a>
+  📽️&nbsp;<a href="https://drive.google.com/file/d/144gsnWVcNxocS2kdkB10TosGteA9R5wm/view?usp=share_link">Slides</a>&ensp;
+  <img align="texttop" src="figs/icons/training-trajectory.svg" width="19" alt="">&nbsp;<a href="https://console.zevoai.dev/public">Zevo Trajectories</a>&ensp;
+  📖&nbsp;<a href="https://zevoai.dev/docs/">User&nbsp;Manual</a>
 </p>
 
 ## News
