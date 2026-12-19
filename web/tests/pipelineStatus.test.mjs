@@ -95,3 +95,15 @@ test('repair metadata remains visible after the repair agent hands off to a remo
   assert.equal(pipelineTicketStatuses([{ ...repair, status: 'succeeded' }], [running], [], []).get(train.id), 'succeeded');
   assert.equal(pipelineTicketStatuses([{ ...repair, repair_route: 'orchestrator' }], [running], [], []).get(train.id), 'running');
 });
+
+test('reactivated historical remeasurement is visible without reviving ordinary old failures', () => {
+  const latest = { ...train, id: 'latest', iteration: 12, status: 'succeeded',
+    created_at: '2026-12-18T01:00:00Z', updated_at: '2026-12-18T02:00:00Z' };
+  const historical = { ...train, id: 'historical', iteration: 6, remeasurement: true,
+    updated_at: '2026-12-19T05:06:43Z', status: 'failed' };
+  assert.equal(stationStateFromTickets([historical, latest]), 'failed');
+  assert.equal(stationStateFromTickets([{ ...historical, status: 'queued' }, latest]), 'waiting');
+  assert.equal(stationStateFromTickets([{ ...historical, status: 'running' }, latest]), 'active');
+  assert.equal(stationStateFromTickets([{ ...historical, status: 'succeeded' }, latest]), 'done');
+  assert.equal(stationStateFromTickets([{ ...historical, remeasurement: false }, latest]), 'done');
+});

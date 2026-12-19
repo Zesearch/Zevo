@@ -104,7 +104,7 @@ def store_batch(run, batch):
     # Keep the existing SQL projections and cheap status checks independent of
     # filesystem reads. Full snapshots and diagnostics are never in this index.
     index = {key: deepcopy(body[key]) for key in
-             ("id", "status", "lane", "base_model", "reuse_tickets", "handoff_pending", "configs")
+             ("id", "status", "lane", "base_model", "reuse_tickets", "handoff_pending", "configs", "storage_version")
              if key in body}
     index["cohort"] = []
     for member in body.get("cohort", []):

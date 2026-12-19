@@ -68,5 +68,11 @@ export function pipelineTicketStatuses(
 /** A station spans iterations; the latest work in each lane/stage supersedes
  * its earlier attempts, while concurrent held-out work remains independent. */
 export function stationStateFromTickets(tickets: Ticket[]): PipelineState {
-  return pipelineState(timelineTicketStatus(tickets.map((ticket) => ({ ...ticket, iteration: 0 }))));
+  return pipelineState(timelineTicketStatus(tickets.map((ticket) => ({
+    ...ticket, iteration: 0,
+    // Reused historical tickets can become current again during remeasurement.
+    // Ordinary old failures still yield to their replacement tickets.
+    created_at: ticket.remeasurement && !["succeeded", "skipped", "cancelled"].includes(ticket.status)
+      ? ticket.updated_at || ticket.created_at : ticket.created_at,
+  }))));
 }

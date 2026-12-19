@@ -138,6 +138,19 @@ async def queue_wakeup(
                 await session.commit()
                 await session.refresh(existing)
                 return existing
+            revision = str((payload or {}).get("measurement_revision") or "")
+            if revision and revision != str((existing.payload or {}).get("measurement_revision") or "") and existing.source != "on_demand":
+                # The old queued event may belong to an earlier measurement.
+                # Promote the new immutable identity instead of dropping it.
+                existing.source = source
+                existing.reason = reason
+                existing.trigger_detail = trigger_detail
+                existing.payload = {**(payload or {}), **{
+                    k: v for k, v in (existing.payload or {}).items() if k.startswith("input_validation_")}}
+                existing.scheduled_for = datetime.now(timezone.utc)
+                await session.commit()
+                await session.refresh(existing)
+                return existing
             row = AgentWakeupRequest(
                 agent_id=agent_id, ticket_id=ticket_id, source=source,
                 status="coalesced", trigger_detail=trigger_detail,
