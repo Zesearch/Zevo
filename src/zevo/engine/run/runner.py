@@ -5060,7 +5060,20 @@ async def run_ticket(
     from zevo.engine.run.lifecycle import finalization, finalization_allows
     if run.cancel_requested_at is not None:
         return tk
-    from zevo.engine.run.remeasurement import pending, inference_waits_for_revision
+    from zevo.engine.run.remeasurement import pending, inference_waits_for_revision, active_revision, batches
+    expected_revision = str((activation_payload or {}).get("measurement_revision") or "")
+    attempt_revision = (active_revision(run, tk.id)
+                        if tk.agent_id in {"inference", "evaluation"} else "")
+    if expected_revision and expected_revision != attempt_revision:
+        batch = next((b for b in batches(run) if b["id"] == expected_revision), None)
+        if batch and batch["status"] not in {"running", "paused"}:
+            return tk  # Delayed wake for a settled revision must not launch newer work.
+        from zevo.engine.run.wakeup import WakeupDeferred
+        raise WakeupDeferred("measurement_revision_unavailable")
+    if activation_reason == "token budget cohort remeasurement" and not attempt_revision:
+        from zevo.engine.run.wakeup import WakeupDeferred
+        raise WakeupDeferred("measurement_revision_unavailable")
+    tk._measurement_revision = expected_revision or attempt_revision
     if inference_waits_for_revision(run, tk):
         from zevo.engine.run.wakeup import WakeupDeferred
         raise WakeupDeferred("inference_measurement_revision_pending")

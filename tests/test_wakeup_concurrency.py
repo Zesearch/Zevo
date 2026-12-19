@@ -557,3 +557,18 @@ async def test_obsolete_cron_skipped_without_losing_real_events(db, monkeypatch,
         if not expected:
             assert w.status == 'completed' and w.finished_at
             assert 'skipped obsolete cron' in w.reason
+
+
+@pytest.mark.asyncio
+async def test_new_measurement_revision_replaces_stale_queued_identity(db):
+    async with db() as session:
+        old = AgentWakeupRequest(agent_id="inference", ticket_id="reused", source="handoff",
+                                 status="queued", payload={"measurement_revision": "old"})
+        session.add(old)
+        await session.commit()
+        wake = await queue_wakeup(session, agent_id="inference", ticket_id="reused",
+                                  source="handoff", reason="token budget cohort remeasurement",
+                                  payload={"measurement_revision": "new"})
+        assert wake.id == old.id
+        assert wake.status == "queued"
+        assert wake.payload["measurement_revision"] == "new"

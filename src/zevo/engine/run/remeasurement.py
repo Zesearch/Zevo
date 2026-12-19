@@ -5,6 +5,9 @@ stay frozen. Results remain private until every checkpoint has been rescored.
 """
 from __future__ import annotations
 
+import asyncio
+from contextlib import asynccontextmanager
+from weakref import WeakValueDictionary
 from copy import deepcopy
 import csv
 from datetime import datetime, timezone
@@ -14,8 +17,8 @@ from pathlib import Path
 from uuid import uuid4
 from typing import Any
 
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from zevo.contracts.configuration import InferenceRunConfig, load_inference_config, inference_execution_contract
 from zevo.contracts.inference import GenerationDiagnostics
@@ -31,6 +34,47 @@ MIN_RELATIVE_TRUNCATION_DROP = 0.10
 Batch = dict[str, Any]
 SUCCESS = {"succeeded", "degraded"}
 TERMINAL = SUCCESS | {"failed", "cancelled", "skipped"}
+
+
+# Advancement commits several times. A row lock alone cannot protect the
+# detached batch across those commits. Serialize both lanes of a Run because
+# they share the lifecycle JSON, on a dedicated connection that keeps its lock.
+_local_advance_locks = WeakValueDictionary()
+
+
+@asynccontextmanager
+async def _advancement_lock(session: AsyncSession, run_id: str):
+    engine = session.bind.engine if isinstance(session.bind, AsyncConnection) else session.bind
+    if engine.dialect.name != "postgresql":
+        key = (asyncio.get_running_loop(), engine, run_id)
+        lock = _local_advance_locks.setdefault(key, asyncio.Lock())
+        if lock.locked():
+            yield False
+            return
+        async with lock:
+            yield True
+        return
+    async with engine.connect() as connection:
+        key = f"measurement-advance:{run_id}"
+        try:
+            acquired = bool((await connection.execute(
+                text("SELECT pg_try_advisory_lock(hashtext(:key))"), {"key": key}
+            )).scalar())
+        except BaseException:
+            # Acquisition may have reached PostgreSQL before cancellation.
+            await connection.invalidate()
+            raise
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                try:
+                    await connection.execute(
+                        text("SELECT pg_advisory_unlock(hashtext(:key))"), {"key": key})
+                except BaseException:
+                    # Never return a connection still holding a session lock.
+                    await connection.invalidate()
+                    raise
 
 
 def batches(run: Run) -> list[Batch]:
@@ -125,6 +169,16 @@ def active_attempt(run: Run, ticket_id: str) -> dict:
     return {}
 
 
+def active_revision(run: Run, ticket_id: str) -> str:
+    attempt = active_attempt(run, ticket_id)
+    if attempt:
+        return str(attempt["revision"])
+    # Legacy batches created dedicated replay tickets rather than reusing them.
+    return next((str(b["id"]) for b in batches(run)
+                 if b["status"] in {"running", "paused"} and not b.get("reuse_tickets")
+                 and ticket_id in replay_ids(b)), "")
+
+
 def progress_attempts(run: Run, ticket_id: str) -> list[dict]:
     """Display scopes survive publication without reactivating completed work."""
     from zevo.engine.run.measurement_storage import StoredBatch
@@ -208,11 +262,19 @@ def enlarged_config(config: InferenceRunConfig, pins: dict) -> InferenceRunConfi
     return InferenceRunConfig.model_validate(body)
 
 
+class StaleMeasurementBatch(RuntimeError):
+    """A writer must re-read a revision rather than replace newer progress."""
+
+
 def _store(run: Run, batch: Batch) -> None:
     from zevo.engine.run.measurement_storage import compact_history, store_batch
     compact_history(run)
-    stored = store_batch(run, batch)
     items = list((run.lifecycle or {}).get(KEY, []))
+    current = next((b for b in items if b["id"] == batch["id"]), None)
+    if current and current.get("storage_version", 0) != batch.get("storage_version", 0):
+        raise StaleMeasurementBatch("measurement batch changed; reload before advancing")
+    batch["storage_version"] = (current.get("storage_version", 0) if current else 0) + 1
+    stored = store_batch(run, batch)
     items = [stored if b["id"] == batch["id"] else b for b in items]
     if not any(b["id"] == batch["id"] for b in items):
         items.append(stored)
@@ -604,6 +666,11 @@ def evaluation_members(batch: Batch, item: dict) -> list[str]:
 async def _begin_attempt(session: AsyncSession, run: Run, batch: Batch, item: dict,
                          ticket: Ticket, kind: str) -> None:
     from zevo.engine.run.runner import _latest_slurm_resource_request
+    existing = item.get(f"{kind}_attempt")
+    if existing:
+        if existing.get("revision") != batch["id"]:
+            raise ValueError("measurement attempt belongs to a different revision")
+        return
     products = list((await session.scalars(select(WorkProduct).where(WorkProduct.ticket_id == ticket.id))).all())
     resource = await _latest_slurm_resource_request(session, ticket) if kind == "inference" else None
     item[f"{kind}_attempt"] = {
@@ -675,10 +742,11 @@ async def _new_inference(session: AsyncSession, run: Run, batch: Batch, item: di
     return ticket
 
 
-async def _enqueue(session: AsyncSession, ticket: Ticket) -> None:
+async def _enqueue(session: AsyncSession, ticket: Ticket, *, revision: str) -> None:
     from zevo.engine.run.wakeup import queue_wakeup
     await queue_wakeup(session, agent_id=ticket.agent_id, ticket_id=ticket.id,
-                       source="handoff", reason="token budget cohort remeasurement")
+                       source="handoff", reason="token budget cohort remeasurement",
+                       payload={"measurement_revision": revision})
 
 
 async def _scores(session: AsyncSession, ticket: Ticket, suite: list[dict], run: Run | None = None) -> dict[str, dict]:
@@ -801,6 +869,12 @@ async def advance(session: AsyncSession, run_id: str, *, lane: str | None = None
         for current_lane in ("optimization", "held_out_test"):
             await advance(session, run_id, lane=current_lane)
         return
+    async with _advancement_lock(session, run_id) as acquired:
+        if acquired:
+            await _advance_locked(session, run_id, lane=lane)
+
+
+async def _advance_locked(session: AsyncSession, run_id: str, *, lane: str) -> None:
     from zevo.engine.run.runner import _spawn_validation_eval, _spawn_holdout_eval
     run = await _locked_run(session, run_id)
     if run is None or run.status not in {"planning", "running"} or run.cancel_requested_at is not None:
@@ -821,12 +895,12 @@ async def advance(session: AsyncSession, run_id: str, *, lane: str | None = None
         for item in batch["cohort"]:
             if item.get("retained_only"):
                 continue
-            inference = await session.get(Ticket, item["inference_id"])
+            inference = await session.get(Ticket, item["inference_id"], populate_existing=True)
             if inference is None or (batch.get("reuse_tickets") and not item.get("inference_attempt")):
                 inference = await _new_inference(session, run, batch, item)
             if inference.status not in TERMINAL:
                 if inference.status == "queued":
-                    await _enqueue(session, inference)
+                    await _enqueue(session, inference, revision=batch["id"])
                 return
             if inference.status not in SUCCESS:
                 raise ValueError(f"checkpoint replay failed: {inference.id}; previous scores retained")
@@ -882,7 +956,7 @@ async def advance(session: AsyncSession, run_id: str, *, lane: str | None = None
             await session.commit()
             if item.get("retained_only"):
                 continue
-            evaluation = await session.get(Ticket, item["evaluation_id"]) if item.get("evaluation_id") else None
+            evaluation = await session.get(Ticket, item["evaluation_id"], populate_existing=True) if item.get("evaluation_id") else None
             if evaluation is None or (batch.get("reuse_tickets") and not item.get("evaluation_attempt")):
                 name = evaluation_members(batch, item)[0]
                 item["evaluation_id"] = f"{item['inference_id']}-eval"
@@ -933,12 +1007,15 @@ async def advance(session: AsyncSession, run_id: str, *, lane: str | None = None
                 await session.commit()
             if evaluation.status not in TERMINAL:
                 if evaluation.status == "queued":
-                    await _enqueue(session, evaluation)
+                    await _enqueue(session, evaluation, revision=batch["id"])
                 return
             if evaluation.status not in SUCCESS:
                 raise ValueError(f"cohort evaluation failed: {evaluation.id}; previous scores retained")
         await _publish(session, run, batch)
         await _handoff(session, run, batch)
+    except StaleMeasurementBatch:
+        await session.rollback()
+        return  # The periodic reconciler retries from the committed revision.
     except (ValueError, OSError) as exc:
         await session.rollback()
         run = await _locked_run(session, run_id)

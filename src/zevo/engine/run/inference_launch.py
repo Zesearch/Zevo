@@ -215,12 +215,16 @@ async def prepare_launch(session, run, ticket, inp):
         return inp
     pins = frozen_inputs(inp)
     from zevo.db import Run
-    from zevo.engine.run.remeasurement import active_attempt
+    from zevo.engine.run.remeasurement import active_attempt, active_revision
     # Serialize lifecycle updates; repair must retain the original pins, while
     # an engine-authorized length remeasurement gets its own revision.
     await session.execute(select(Run).where(Run.id == run.id).with_for_update().execution_options(populate_existing=True))
     attempt = active_attempt(run, ticket.id)
-    revision = str(attempt["revision"]) if attempt else "original"
+    expected_revision = getattr(ticket, "_measurement_revision", "")
+    if expected_revision and active_revision(run, ticket.id) != expected_revision:
+        from zevo.engine.run.wakeup import WakeupDeferred
+        raise WakeupDeferred("measurement_revision_changed_during_preparation")
+    revision = expected_revision or (str(attempt["revision"]) if attempt else "original")
     all_pins = dict((run.lifecycle or {}).get("inference_reuse_artifacts", {}))
     ticket_pins = dict(all_pins.get(ticket.id, {}))
     if revision in ticket_pins:
