@@ -32,7 +32,7 @@ def authorized(ticket, row):
                 and str((row.meta or {}).get("scheduler_state") or "").split("+")[0].split(" ")[0] in TERMINAL)
 
 
-def verify_files(root, request, ticket_id, executed_config, world_size):
+def verify_files(root, request, ticket_id, executed_config, world_size, executed_snapshot=None):
     """Read metadata and inventory only; the next worker must verify real restore.
 
     Supports standard full-state Transformers/TRL checkpoints, including sharded
@@ -50,8 +50,9 @@ def verify_files(root, request, ticket_id, executed_config, world_size):
         return value
     checkpoint = owned(request["checkpoint_path"])
     plan_path = owned(request["plan_path"])
-    config = owned(executed_config)
-    if hashlib.sha256(config.read_bytes()).hexdigest() != request["config_sha256"]:
+    config_bytes = (owned(executed_config).read_bytes() if executed_snapshot is None
+                    else executed_snapshot.encode('utf-8'))
+    if hashlib.sha256(config_bytes).hexdigest() != request["config_sha256"]:
         raise ValueError("executed configuration differs from continuation")
     plan = json.loads(plan_path.read_text())
     if (plan.get("ticket_id") != ticket_id
@@ -68,6 +69,61 @@ def verify_files(root, request, ticket_id, executed_config, world_size):
     return {**request, "checkpoint_path": str(checkpoint), "plan_path": str(plan_path),
             "ticket_id": ticket_id, "verified": True,
             "state_sha256": hashlib.sha256((checkpoint / "trainer_state.json").read_bytes()).hexdigest()}
+
+
+async def verify_declared_repair_resume(session, ticket, row, config_path):
+    """Verify an explicit repair resume before allocating or submitting work.
+
+    The caller first compares the candidate to the registered configuration.
+    Bind the saved plan to that trusted snapshot, never an agent's new YAML.
+    """
+    import yaml
+    from zevo.contracts.training_resume import resume_mode
+    from zevo.engine.run.remote_jobs import _device_info_for_ticket, _ssh
+    candidate = yaml.safe_load(Path(config_path).read_text())
+    impl = candidate.get('training', {}).get('implementation_config', {})
+    if resume_mode(impl) != 'checkpoint':
+        return
+    meta = row.meta or {}
+    snapshot = meta.get('training_config_snapshot', '')
+    digest = meta.get('training_config_sha256', '')
+    if not snapshot or hashlib.sha256(snapshot.encode()).hexdigest() != digest:
+        raise ValueError('checkpoint repair needs the registered configuration snapshot')
+    original = yaml.safe_load(snapshot)
+    plan_path = original.get('training', {}).get('implementation_config', {}).get('training_plan_path')
+    checkpoint = impl.get('resume_path')
+    if not checkpoint or not plan_path:
+        raise ValueError('checkpoint repair needs explicit resume_path and original training_plan_path')
+    workdir = PurePosixPath(meta['remote_workdir'])
+    if workdir.parent.name != ticket.id:
+        raise ValueError('workload directory is not owned by this Train ticket')
+    info = await _device_info_for_ticket(session, ticket)
+    if info is None:
+        raise ValueError('checkpoint repair has no verified device route')
+    arguments = dict(root=str(workdir.parent), ticket_id=ticket.id, executed_config='',
+                     executed_snapshot=snapshot, world_size=original['training'].get('world_size', 1))
+    # The remote reader checks ownership before opening state or plan files.
+    program = inspect.getsource(verify_resume_checkpoint) + '\n' + inspect.getsource(verify_files) + '\n'
+    program += f'''
+import json
+from pathlib import Path
+root = Path({str(workdir.parent)!r}).resolve()
+checkpoint = Path({checkpoint!r}).resolve()
+plan = Path({plan_path!r}).resolve()
+if not checkpoint.is_relative_to(root) or not plan.is_relative_to(root):
+    raise ValueError('continuation artifact is outside this Train ticket')
+state = json.loads((checkpoint / 'trainer_state.json').read_text())
+if {impl.get('resume_step')!r} is not None and state.get('global_step') != {impl.get('resume_step')!r}:
+    raise ValueError('resume_step differs from checkpoint state')
+request = dict(checkpoint_path=str(checkpoint), plan_path=str(plan),
+               completed_steps=state['global_step'], planned_steps=state['max_steps'], config_sha256={digest!r})
+print(json.dumps(verify_files(request=request, **{arguments!r})))
+'''
+    result = await _ssh(info, 'python3 -c ' + shlex.quote(program), timeout_seconds=60)
+    if not result.get('ok'):
+        raise ValueError('cannot verify repair checkpoint: ' + str(result.get('error', ''))[-4000:])
+    proof = json.loads(result.get('stdout', '').strip().splitlines()[-1])
+    row.meta = {**meta, 'repair_resume_verification': proof}
 
 
 async def verify_remote_config(info, remote_workdir, config_path, digest):

@@ -4515,6 +4515,10 @@ async def _submit_validated_slurm_stage_once(
         from zevo.engine.run.adaptive_training import checkpoint_resume_authorized
         verify_repair_training_config(previous, Path(contract.script_path).with_name("train_config.yaml"),
             train_input=inp, continuation=walltime_resume or checkpoint_resume_authorized(run, ticket, previous))
+        if previous is not None and not walltime_resume and not checkpoint_resume_authorized(run, ticket, previous):
+            from zevo.engine.run.training_continuation import verify_declared_repair_resume
+            await verify_declared_repair_resume(session, ticket, previous,
+                Path(contract.script_path).with_name("train_config.yaml"))
         training_digest = hashlib.sha256(Path(contract.script_path).with_name("train_config.yaml").read_bytes()).hexdigest()
         if walltime_resume and training_digest != resume_proof["config_sha256"]:
             raise ValueError("walltime continuation must preserve the frozen training configuration")

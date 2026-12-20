@@ -68,6 +68,20 @@ def _launch(before, after):
         for i, (x, y) in enumerate(zip(a, b)))
 
 
+def _resume_launch(before, after):
+    if not isinstance(before, str) or not isinstance(after, str):
+        return False
+    try:
+        a, b = shlex.split(before), shlex.split(after)
+    except ValueError:
+        return False
+    return len(a) == len(b) and all(
+        x == y or (i > 0 and a[i-1] == '--config'
+                   and all(v.startswith('/') and v.endswith(('.yaml', '.yml'))
+                           and '..' not in v.split('/') for v in (x, y)))
+        for i, (x, y) in enumerate(zip(a, b)))
+
+
 def _allowed(path, before, after):
     if path[:-1] == _IMPL and path[-1] in _OUTPUT_PATHS:
         # Train owns output layout and runtime-state isolation. Directory names
@@ -216,6 +230,9 @@ def _subset(expected, actual):
 
 def _classify_train_changes(audit, before, after, inp):
     training = after.get('training', {})
+    from zevo.contracts.training_resume import resume_mode
+    impl = training.get('implementation_config', {})
+    continuing = resume_mode(impl) == 'checkpoint'
     # Resolve pins from the engine-built input, not from agent-authored YAML.
     for key, value in (getattr(inp, 'configuration_pins', {}) or {}).items():
         actual = training.get(key, after.get(key, _MISSING))
@@ -227,6 +244,19 @@ def _classify_train_changes(audit, before, after, inp):
             raise ValueError(f'Train repair violates {field}')
     for change in audit['changes']:
         parts = tuple(change['path'].split('.'))
+        if continuing:
+            # Only explicit resume bookkeeping is exempt. Unknown fields,
+            # reward-module hashes and optimizer changes remain substantive.
+            if parts[:-1] == _IMPL and parts[-1] in {'resume_mode', 'resume_path', 'resume_step'}:
+                change['execution_only'] = True
+            if parts == _IMPL + ('launch_command',) and _resume_launch(change['before'], change['after']):
+                change['execution_only'] = True
+            if parts == _IMPL + ('remote_config_path',):
+                path = change['after']
+                change['execution_only'] = isinstance(path, str) and path.startswith('/') and '..' not in path.split('/')
+            if parts == _IMPL + ('resume_step',) and (
+                    type(impl.get('resume_step')) is not int or impl['resume_step'] <= 0):
+                raise ValueError('resume_step must be a positive integer')
         owned = not _requires_review(parts)
         # Supervision scope is Train-owned; method objectives remain fixed.
         if parts == ('loss_contract', 'target_scope'):
@@ -244,7 +274,10 @@ def _classify_train_changes(audit, before, after, inp):
             change['execution_only'] = False
 
     if any(c.get('train_owned') and not c['execution_only'] for c in audit['changes']):
-        impl = training.get('implementation_config', {})
-        from zevo.contracts.training_resume import resume_mode
-        if resume_mode(impl) != 'none':
+        if continuing:
             raise ValueError('Train-owned tuning must restart from the original parent, not a checkpoint continuation')
+    if continuing:
+        audit['restart_mode'] = 'checkpoint'
+        audit['resume_path'] = impl.get('resume_path')
+        audit['resume_step'] = impl.get('resume_step')
+        audit['source_plan_path'] = before.get('training', {}).get('implementation_config', {}).get('training_plan_path')

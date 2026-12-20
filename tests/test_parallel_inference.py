@@ -28,6 +28,15 @@ summaries = []
 print("MASK=" + os.environ["CUDA_VISIBLE_DEVICES"], flush=True)
 print("WORKER_HOME=" + os.environ["HOME"], flush=True)
 print("FLASHINFER_CACHE=" + os.environ["FLASHINFER_CACHE_DIR"], flush=True)
+if os.environ.get("FAKE_WORKER_BARRIER"):
+    from pathlib import Path
+    barrier = Path(os.environ["FAKE_WORKER_BARRIER"])
+    (barrier / os.environ["CUDA_VISIBLE_DEVICES"]).touch()
+    deadline = time.monotonic() + 10
+    while not all((barrier / mask).exists() for mask in ("0", "1")):
+        if time.monotonic() >= deadline:
+            sys.exit(11)
+        time.sleep(0.01)
 if os.environ.get("FAKE_FAIL_MASK") == os.environ["CUDA_VISIBLE_DEVICES"]:
     if os.environ.get("FAKE_FAIL_AFTER_ARTIFACT"):
         deadline = time.monotonic() + 10
@@ -113,12 +122,17 @@ def _suite(tmp_path: Path, row_counts: list[int]) -> Path:
     return suite
 
 
-def _run(tmp_path: Path, row_counts: list[int], turns: int = 1, scope: str = "measured") -> tuple[str, list[dict]]:
+def _run(tmp_path: Path, row_counts: list[int], turns: int = 1, scope: str = "measured",
+         *, synchronize_workers: bool = False) -> tuple[str, list[dict]]:
     predict = tmp_path / "predict.py"
     predict.write_text(FAKE_PREDICT, encoding="utf-8")
     suite = _suite(tmp_path, row_counts)
     summary = tmp_path / "summary.json"
     env = dict(os.environ, CUDA_VISIBLE_DEVICES="0,1", TMPDIR="/tmp", FAKE_TURNS=str(turns))
+    if synchronize_workers:
+        barrier = tmp_path / "worker-barrier"
+        barrier.mkdir()
+        env["FAKE_WORKER_BARRIER"] = str(barrier)
     result = subprocess.run(
         [sys.executable, str(HELPER), "--predict", str(predict),
          "--model", "unused", "--suite", str(suite),
@@ -127,9 +141,18 @@ def _run(tmp_path: Path, row_counts: list[int], turns: int = 1, scope: str = "me
         env=env, capture_output=True, text=True, timeout=30,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "MASK=0" in result.stdout and "MASK=1" in result.stdout
-    assert len(json.loads(summary.read_text())["members"]) == len(row_counts)
-    return result.stdout, json.loads(suite.read_text())["members"]
+    # Dynamic work claiming permits one replica to finish every short task.
+    masks = {line.split("MASK=", 1)[1] for line in result.stdout.splitlines() if "MASK=" in line}
+    assert masks and masks <= {"0", "1"}
+    summaries = json.loads(summary.read_text())["members"]
+    assert [m["name"] for m in summaries] == [f"benchmark {i}" for i in range(len(row_counts))]
+    assert [m["n_rows"] for m in summaries] == row_counts
+    members = json.loads(suite.read_text())["members"]
+    for member, count in zip(members, row_counts):
+        with open(member["output"], newline="", encoding="utf-8") as handle:
+            rows = list(csv.DictReader(handle))
+        assert rows == [{"id": str(i), "prediction": f"answer-{i}"} for i in range(count)]
+    return result.stdout, members
 
 
 def test_sample_suite_marks_progress_as_calibration(tmp_path):
@@ -155,8 +178,11 @@ def test_large_single_benchmark_is_sharded_and_merged_in_original_order(tmp_path
 
 
 def test_separate_benchmarks_share_one_job_but_use_distinct_gpus(tmp_path: Path) -> None:
-    output, members = _run(tmp_path, [1400, 1300])
+    # Hold each worker's first task until both have claimed work, so isolation
+    # coverage does not depend on OS scheduling or the speed of fake inference.
+    output, members = _run(tmp_path, [1400, 1300], synchronize_workers=True)
     assert "2 independent replica(s)" in output
+    assert "MASK=0" in output and "MASK=1" in output
     homes = [line.split("=", 1)[1] for line in output.splitlines()
              if "WORKER_HOME=" in line]
     flashinfer = [line.split("=", 1)[1] for line in output.splitlines()

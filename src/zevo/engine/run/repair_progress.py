@@ -103,18 +103,33 @@ def verify_repair_training_config(previous, path, *, train_input=None, continuat
     from zevo.engine.run.training_config_retry import compare_registered
     meta = previous.meta or {}
     state = str(meta.get('scheduler_state') or '').split(' ')[0].upper().rstrip('+')
+    import yaml
+    from zevo.contracts.training_resume import resume_mode
+    try:
+        candidate = yaml.safe_load(Path(path).read_text())
+    except yaml.YAMLError as exc:
+        raise TrainingConfigurationReviewRequired('Invalid training YAML') from exc
+    implementation = candidate.get('training', {}).get('implementation_config', {}) if isinstance(candidate, dict) else {}
+    declared_resume = resume_mode(implementation) == 'checkpoint'
+    if declared_resume:
+        from zevo.engine.run.training_continuation import TERMINAL
+        if state not in TERMINAL or train_input is None:
+            raise TrainingConfigurationReviewRequired('checkpoint repair requires a terminal workload and bound training input')
     fresh_repair = (train_input is not None and not continuation
         and getattr(train_input, 'continuation', None) is None
         and (state in {'FAILED', 'OUT_OF_MEMORY', 'NODE_FAIL', 'BOOT_FAIL'}
              or state == 'COMPLETED' and execution_retry_authorized(meta))
         and not meta.get('training_continuation') and not meta.get('stage_continuation'))
     try:
-        audit = compare_registered(meta, path, train_input=train_input if fresh_repair else None)
+        audit = compare_registered(meta, path, train_input=train_input if fresh_repair or declared_resume else None)
     except (ValueError, OSError) as exc:
         raise TrainingConfigurationReviewRequired(f'{message}: {exc}') from exc
     blocked = [c['path'] for c in audit['changes'] if not c['execution_only'] and not c.get('train_owned')]
     if blocked:
         raise TrainingConfigurationReviewRequired(f"{message}; changed fields: {', '.join(blocked)}")
+    if declared_resume:
+        audit['restart_mode'] = 'checkpoint'
+        audit['authority'] = 'unchanged_training_resume'
     if any(c.get('train_owned') and not c['execution_only'] for c in audit['changes']):
         audit['authority'] = 'train'
         audit['restart_mode'] = 'restart_parent'
