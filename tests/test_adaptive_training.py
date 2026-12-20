@@ -296,10 +296,11 @@ def test_sharded_resume_requires_optimizer_and_all_rank_rng(helper, tmp_path, la
             (tmp_path / f"global_step20/bf16_zero_pp_rank_{rank}_mp_rank_00_optim_states.pt").write_bytes(b"optimizer")
             (tmp_path / f"global_step20/zero_pp_rank_{rank}_mp_rank_00_model_states.pt").write_bytes(b"model and scheduler")
     else:
-        (tmp_path / "optimizer_0").mkdir()
-        (tmp_path / "optimizer_0/0.distcp").write_bytes(b"optimizer")
-        (tmp_path / "pytorch_model_fsdp_0").mkdir()
-        (tmp_path / "pytorch_model_fsdp_0/0.distcp").write_bytes(b"model")
+        for directory in ("optimizer_0", "pytorch_model_fsdp_0"):
+            (tmp_path / directory).mkdir()
+            (tmp_path / directory / ".metadata").write_bytes(b"metadata")
+            for rank in range(2):
+                (tmp_path / directory / f"__{rank}_0.distcp").write_bytes(b"state shard")
         (tmp_path / "scheduler.pt").write_bytes(b"scheduler")
     assert helper.verify_resume_checkpoint(tmp_path, step=20, planned_steps=100, world_size=2)["global_step"] == 20
     (tmp_path / "rng_state_1.pth").unlink()

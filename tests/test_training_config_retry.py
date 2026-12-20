@@ -397,3 +397,65 @@ def test_reviewed_repair_distinguishes_approval_from_ownership(tmp_path, monkeyp
                 verify_repair_training_config(row, path, train_input=SimpleNamespace())
             row.meta['training_configuration_approval']['released'] = True
             verify_repair_training_config(row, path, train_input=SimpleNamespace())
+
+
+@pytest.mark.parametrize('state', ['FAILED', 'COMPLETED', 'TIMEOUT', 'PREEMPTED'])
+def test_explicit_resume_is_bookkeeping_not_training_tuning(tmp_path, state):
+    row, path, value = fresh_repair(tmp_path)
+    row.meta['scheduler_state'] = state
+    value['training']['implementation_config'].update(
+        resume_mode='checkpoint', resume_path='/run/train/checkpoint-1452', resume_step=1452,
+        training_plan_path='/run/train/attempt-2/plan.json')
+    path.write_text(yaml.safe_dump(value))
+    verify_repair_training_config(row, path, train_input=SimpleNamespace())
+    audit = row.meta['training_config_retry_audit']
+    assert audit['restart_mode'] == 'checkpoint'
+    assert audit['authority'] == 'unchanged_training_resume'
+    assert all(c['execution_only'] for c in audit['changes'])
+
+
+@pytest.mark.parametrize('change', ['learning_rate', 'reward', 'batch', 'steps', 'method', 'data', 'world_size', 'launch'])
+def test_resume_declaration_cannot_hide_training_changes(tmp_path, change):
+    row, path, value = fresh_repair(tmp_path)
+    impl = value['training']['implementation_config']
+    impl.update(resume_mode='checkpoint', resume_path='/run/train/checkpoint-1452', resume_step=1452)
+    if change == 'learning_rate': value['training']['learning_rate'] = 3e-5
+    if change == 'reward': impl['reward_module_sha256'] = 'new-reward'
+    if change == 'batch': value['training']['batch_size'] = 16
+    if change == 'steps': impl['planned_optimizer_steps'] = 2000
+    if change == 'method': value['training_method'] = 'grpo'
+    if change == 'data': value['data_signature'] = 'new-data'
+    if change == 'world_size': value['training']['world_size'] = 8
+    if change == 'launch': impl['launch_command'] = 'python different_trainer.py'
+    path.write_text(yaml.safe_dump(value))
+    with pytest.raises(ValueError):
+        verify_repair_training_config(row, path, train_input=SimpleNamespace())
+
+
+def test_resume_rejects_live_workload_and_invalid_step(tmp_path):
+    row, path, value = fresh_repair(tmp_path)
+    value['training']['implementation_config'].update(
+        resume_mode='checkpoint', resume_path='/run/train/checkpoint', resume_step=-1)
+    path.write_text(yaml.safe_dump(value))
+    with pytest.raises(ValueError, match='positive integer'):
+        verify_repair_training_config(row, path, train_input=SimpleNamespace())
+    row.meta['scheduler_state'] = 'RUNNING'
+    with pytest.raises(ValueError, match='terminal workload'):
+        verify_repair_training_config(row, path, train_input=SimpleNamespace())
+
+
+def test_resume_config_path_change_preserves_executable_and_arguments(tmp_path):
+    row, path, value = fresh_repair(tmp_path)
+    original = yaml.safe_load(row.meta['training_config_snapshot'])
+    original['training']['implementation_config']['launch_command'] = 'python train.py --config /run/train/config.yaml --seed 0'
+    raw = yaml.safe_dump(original)
+    row.meta.update(training_config_snapshot=raw, training_config_sha256=hashlib.sha256(raw.encode()).hexdigest())
+    impl = value['training']['implementation_config']
+    impl.update(resume_mode='checkpoint', resume_path='/run/train/checkpoint-1452', resume_step=1452,
+                launch_command='python train.py --config /run/train/config-resume.yaml --seed 0')
+    path.write_text(yaml.safe_dump(value))
+    verify_repair_training_config(row, path, train_input=SimpleNamespace())
+    impl['launch_command'] = impl['launch_command'].replace('--seed 0', '--seed 1')
+    path.write_text(yaml.safe_dump(value))
+    with pytest.raises(ValueError):
+        verify_repair_training_config(row, path, train_input=SimpleNamespace())

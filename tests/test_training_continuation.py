@@ -246,3 +246,86 @@ async def test_submit_binds_config_before_launch_and_records_path(tmp_path, monk
                 await runner._submit_validated_slurm_stage_once(s,**args)
             assert calls==['bind']
     await engine.dispose()
+
+
+@pytest.fixture
+def fsdp_full(saved):
+    from pathlib import Path
+    ck = Path(saved['request']['checkpoint_path'])
+    (ck / 'optimizer.pt').rename(ck / 'optimizer.bin')
+    (ck / 'pytorch_model_fsdp.bin').write_bytes(b'FSDP full state')
+    return saved
+
+
+def test_fsdp_full_state_continuation(fsdp_full):
+    assert verify_files(**fsdp_full)['verified']
+
+
+@pytest.mark.parametrize('name', ['optimizer.bin', 'pytorch_model_fsdp.bin', 'scheduler.pt', 'rng_state_3.pth'])
+def test_fsdp_full_requires_all_resume_state(fsdp_full, name):
+    from pathlib import Path
+    (Path(fsdp_full['request']['checkpoint_path']) / name).unlink()
+    with pytest.raises(ValueError):
+        verify_files(**fsdp_full)
+
+
+@pytest.mark.parametrize('damage', [None, 'optimizer_rank', 'model_rank', 'metadata', 'world_size'])
+def test_fsdp_distributed_checkpoint_inventory(saved, damage):
+    from pathlib import Path
+    ck = Path(saved['request']['checkpoint_path'])
+    (ck / 'optimizer.pt').unlink()
+    for name in ['optimizer_0', 'pytorch_model_fsdp_0']:
+        directory = ck / name
+        directory.mkdir()
+        (directory / '.metadata').write_bytes(b'distributed metadata')
+        for rank in range(4):
+            (directory / f'__{rank}_0.distcp').write_bytes(b'shard')
+    if damage == 'optimizer_rank': (ck / 'optimizer_0/__3_0.distcp').unlink()
+    if damage == 'model_rank': (ck / 'pytorch_model_fsdp_0/__3_0.distcp').unlink()
+    if damage == 'metadata': (ck / 'optimizer_0/.metadata').unlink()
+    if damage == 'world_size': saved['world_size'] = 2
+    if damage:
+        with pytest.raises(ValueError): verify_files(**saved)
+    else:
+        assert verify_files(**saved)['verified']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('damage', [None, 'optimizer', 'foreign_plan', 'step', 'outside'])
+async def test_explicit_repair_resume_verified_on_remote_host(fsdp_full, monkeypatch, damage, tmp_path):
+    from pathlib import Path
+    import shlex
+    import subprocess
+    import sys
+    import yaml
+    from zevo.engine.run import training_continuation as c, remote_jobs
+    root = Path(fsdp_full['root'])
+    ck = Path(fsdp_full['request']['checkpoint_path'])
+    plan = Path(fsdp_full['request']['plan_path'])
+    original = {'training': {'world_size': 4, 'implementation_config': {
+        'resume_mode': 'none', 'training_plan_path': str(plan)}}}
+    snapshot = yaml.safe_dump(original)
+    digest = hashlib.sha256(snapshot.encode()).hexdigest()
+    plan.write_text(json.dumps(dict(ticket_id='train-ticket', config_sha256=digest, planned_steps=450)))
+    original['training']['implementation_config'].update(resume_mode='checkpoint', resume_path=str(ck), resume_step=15)
+    candidate = root / 'candidate.yaml'
+    candidate.write_text(yaml.safe_dump(original))
+    if damage == 'optimizer': (ck / 'optimizer.bin').unlink()
+    if damage == 'foreign_plan': plan.write_text(json.dumps(dict(ticket_id='other-ticket', config_sha256=digest, planned_steps=450)))
+    if damage == 'step': (ck / 'trainer_state.json').write_text('{"global_step":14,"max_steps":450}')
+    if damage == 'outside':
+        original['training']['implementation_config']['resume_path'] = str(tmp_path / 'foreign')
+        candidate.write_text(yaml.safe_dump(original))
+    row = SimpleNamespace(meta={'remote_workdir': str(root / 'attempt-1'),
+        'training_config_snapshot': snapshot, 'training_config_sha256': digest})
+    async def ssh(info, command, **kwargs):
+        result = subprocess.run([sys.executable, *shlex.split(command)[1:]], capture_output=True, text=True)
+        return dict(ok=result.returncode == 0, stdout=result.stdout, error=result.stderr)
+    monkeypatch.setattr(remote_jobs, '_device_info_for_ticket', AsyncMock(return_value=object()))
+    monkeypatch.setattr(remote_jobs, '_ssh', ssh)
+    if damage:
+        with pytest.raises(ValueError, match='cannot verify repair checkpoint'):
+            await c.verify_declared_repair_resume(None, SimpleNamespace(id='train-ticket'), row, candidate)
+    else:
+        await c.verify_declared_repair_resume(None, SimpleNamespace(id='train-ticket'), row, candidate)
+        assert row.meta['repair_resume_verification']['completed_steps'] == 15
