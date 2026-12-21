@@ -353,6 +353,15 @@ class EvaluationRunnerDriver:
             output = _failed(inp.ticket_id, "; ".join(problems))
             return DriverRunResult(output=output, exit_code=1, driver=self.name)
 
+        from zevo.large_fields import has_references, restore_csv
+        try:
+            if await asyncio.to_thread(has_references, scoring_set):
+                restored = work_dir / "scoring-expanded.csv"
+                await asyncio.to_thread(restore_csv, scoring_set, restored)
+                scoring_set = restored
+        except (OSError, ValueError) as exc:
+            return DriverRunResult(output=_failed(inp.ticket_id, str(exc)), exit_code=1, driver=self.name)
+
         from zevo.engine.artifact_validation import (
             validate_scoring_prediction_artifacts,
         )

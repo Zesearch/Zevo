@@ -220,6 +220,9 @@ def _store_code_answer_chunks(
 
 def resolve_code_answer(value: object) -> object:
     """Resolve an engine-owned content-addressed answer token when present."""
+    from zevo.large_fields import PREFIX, resolve
+    if isinstance(value, str) and value.startswith(PREFIX):
+        return resolve(value)
     if not isinstance(value, str):
         return value
     parts = _token_parts(value)

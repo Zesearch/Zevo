@@ -136,7 +136,11 @@ def make_bundle(inp: EvaluationTaskInput, local: Path, remote: str) -> Path:
                 verify_evaluator(source, entry['evaluator_sha256'])
             dest = Path('inputs') / str(index) / field / source.name
             (root / dest).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, root / dest)
+            from zevo.large_fields import has_references, restore_csv
+            if field == 'scoring_set' and has_references(source):
+                restore_csv(source, root / dest)
+            else:
+                shutil.copyfile(source, root / dest)
             entry[field] = str(Path(remote) / 'bundle' / dest)
     atomic_json(root / 'input.json', payload)
     package = Path(__file__).resolve().parents[1]

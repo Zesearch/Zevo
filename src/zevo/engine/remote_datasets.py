@@ -318,16 +318,11 @@ def _cached_materialization(
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         if meta.get("identity") != identity:
             return None
-        from zevo.code_benchmarks import code_execution_adapter_for
-
-        if (
-            code_execution_adapter_for(str(identity.get("hub_id") or ""))
-            in {"livecodebench", "code_contests"}
-            and meta.get("code_answer_projection") != "content_addressed_v1"
-        ):
-            # Older caches embed multi-gigabyte private tests in CSV cells and
-            # cannot be streamed by the normal tabular pipeline. Re-project
-            # from retained Parquet shards without another Hub download.
+        from zevo.large_fields import PROJECTION_VERSION, threshold_bytes
+        if (meta.get("large_field_projection") != PROJECTION_VERSION
+                or meta.get("large_field_threshold_bytes") != threshold_bytes()):
+            # Old CSVs may embed giant cells even for renamed dataset copies.
+            # Rebuild from shards; changing the threshold also invalidates cache.
             return None
         columns = meta.get("columns")
         n_rows = meta.get("n_rows")
@@ -365,19 +360,15 @@ def _store_materialization(
         data_tmp = entry / f"dataset.{nonce}.tmp"
         meta_tmp = entry / f"metadata.{nonce}.tmp"
         shutil.copy2(source, data_tmp)
-        from zevo.code_benchmarks import code_execution_adapter_for
-
-        adapter = code_execution_adapter_for(str(identity.get("hub_id") or ""))
+        from zevo.large_fields import PROJECTION_VERSION, threshold_bytes
         meta_tmp.write_text(json.dumps({
             "identity": identity,
             "resolved_config": config,
             "resolved_split": split,
             "columns": columns,
             "n_rows": n_rows,
-            "code_answer_projection": (
-                "content_addressed_v1"
-                if adapter in {"livecodebench", "code_contests"} else ""
-            ),
+            "large_field_projection": PROJECTION_VERSION,
+            "large_field_threshold_bytes": threshold_bytes(),
         }, ensure_ascii=False, sort_keys=True), encoding="utf-8")
         os.replace(data_tmp, entry / "dataset.csv")
         # Metadata is the commit marker and is therefore replaced last.
@@ -682,12 +673,8 @@ def _write_parquet_csv(
     path = out / "validation.csv"
     temporary = out / f"validation.{uuid4().hex}.tmp"
     written = 0
-    from zevo.code_benchmarks import (
-        code_execution_adapter_for,
-        externalize_code_answers,
-        store_code_answer_buffer,
-    )
-    adapter = code_execution_adapter_for(hub_id)
+    from zevo.large_fields import externalize, store_buffer, threshold_bytes
+    import pyarrow as pa
     try:
         with temporary.open("w", newline="", encoding="utf-8") as handle:
             writer = _csv.DictWriter(
@@ -713,21 +700,17 @@ def _write_parquet_csv(
                                         row = {}
                                         for column_index, name in enumerate(batch.schema.names):
                                             scalar = batch.column(column_index)[row_index]
-                                            if (adapter == "livecodebench"
-                                                    and name == "private_test_cases"
-                                                    and scalar.is_valid):
+                                            if (scalar.is_valid and (
+                                                    pa.types.is_string(scalar.type)
+                                                    or pa.types.is_large_string(scalar.type))):
                                                 buffer = scalar.as_buffer()
-                                                row[name] = (
-                                                    store_code_answer_buffer(buffer, scope=answer_scope)
-                                                    if buffer.size else ""
-                                                )
+                                                row[name] = (store_buffer(buffer, scope=answer_scope)
+                                                    if buffer.size > threshold_bytes()
+                                                    else externalize(scalar.as_py(), scope=answer_scope))
                                                 del buffer
                                             else:
-                                                row[name] = scalar.as_py()
+                                                row[name] = externalize(scalar.as_py(), scope=answer_scope)
                                             del scalar
-                                        row = externalize_code_answers(
-                                            adapter, row, scope=answer_scope,
-                                        )
                                         writer.writerow({c: _cell(row.get(c)) for c in columns})
                                         del row
                                         written += 1
@@ -773,26 +756,52 @@ async def _materialize_parquet(
         paths.append(await _download_parquet_shard(client, shard, target))
     completed = False
     try:
-        # Conversion is CPU-heavy and LiveCodeBench contains exceptionally
-        # large scalar values. Keep it off the API event loop so setup
-        # heartbeats and progress polling continue while rows are streamed.
-        result = await asyncio.to_thread(
-            _write_parquet_csv,
-            shard_paths=paths,
-            out_dir=out_dir,
-            limit=limit,
-            hub_id=hub_id,
-            answer_scope=answer_scope,
+        # Native decoding and giant-cell conversion must not hold the API
+        # worker's GIL/health-check thread. A killed child is an explicit setup
+        # error, not an invitation to retry the same data through the rows API.
+        import sys
+        request = dict(shard_paths=[str(p) for p in paths], out_dir=out_dir,
+                       limit=limit, hub_id=hub_id, answer_scope=answer_scope)
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "zevo.engine.dataset_convert_worker",
+            cwd=str(Path(__file__).resolve().parents[2]),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(json.dumps(request).encode()),
+                timeout=float(os.environ.get("ZEVO_DATASET_CONVERSION_TIMEOUT_SECONDS", "1800")),
+            )
+        except asyncio.TimeoutError as exc:
+            raise MaterializeError(f"dataset conversion timed out for {hub_id}") from exc
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        if proc.returncode != 0:
+            raise MaterializeError(
+                f"dataset conversion failed for {hub_id} (exit {proc.returncode}): "
+                + stderr.decode("utf-8", "replace")[-1500:]
+            )
+        try:
+            response = json.loads(stdout)
+            result = response.get("result")
+            if result is not None and (not isinstance(result, list) or len(result) != 3):
+                raise ValueError("invalid result length")
+            if result is None and response.get("error_type") not in {"_ParquetUnavailable", "MaterializeError"}:
+                raise ValueError("missing result")
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise MaterializeError("dataset conversion returned an invalid result") from exc
+        if response.get("error_type") == "_ParquetUnavailable":
+            raise _ParquetUnavailable(response["message"])
+        if response.get("error_type") == "MaterializeError":
+            raise MaterializeError(response["message"])
+        result = tuple(result)
         completed = True
         return result
     finally:
-        from zevo.code_benchmarks import code_execution_adapter_for
-
-        if not persistent or (
-            completed and code_execution_adapter_for(hub_id)
-            in {"livecodebench", "code_contests"}
-        ):
+        if not persistent or completed:
             # Large private tests have been moved to compressed, deduplicated
             # answer sidecars. Retaining the converted Parquet would duplicate
             # several gigabytes without helping resume after completion.
@@ -808,12 +817,7 @@ async def _materialize_rows(
     import httpx
     import ijson
 
-    from zevo.code_benchmarks import (
-        code_execution_adapter_for,
-        externalize_code_answers,
-    )
-
-    adapter = code_execution_adapter_for(hub_id)
+    from zevo.large_fields import externalize
     ceiling = limit if limit > 0 else _MAX_FETCH
     offset = 0
     count = 0
@@ -858,9 +862,8 @@ async def _materialize_rows(
                                     if key not in seen_columns and key not in page_seen:
                                         page_seen.add(key)
                                         page_columns.append(key)
-                                projected = externalize_code_answers(
-                                    adapter, row, scope=answer_scope,
-                                )
+                                projected = {key: externalize(value, scope=answer_scope)
+                                             for key, value in row.items()}
                                 json.dump(
                                     projected, handle, ensure_ascii=False,
                                     separators=(",", ":"),
@@ -975,22 +978,11 @@ async def materialize(
         out_dir=out_dir,
     )
     if cached is not None:
-        from zevo.code_benchmarks import (
-            code_execution_adapter_for, rehome_code_answers_csv,
-        )
-
-        adapter = code_execution_adapter_for(ident)
-        if adapter:
-            try:
-                await asyncio.to_thread(
-                    rehome_code_answers_csv,
-                    adapter, cached[0], scope=answer_scope,
-                )
-            except (OSError, ValueError, TypeError) as exc:
-                raise MaterializeError(
-                    f"cannot make cached code answers available for "
-                    f"{answer_scope} scoring: {exc}"
-                ) from exc
+        from zevo.large_fields import rehome_csv
+        try:
+            await asyncio.to_thread(rehome_csv, cached[0], scope=answer_scope)
+        except (OSError, ValueError, TypeError) as exc:
+            raise MaterializeError(f"cannot restore cached large fields for {answer_scope}: {exc}") from exc
         return cached
 
     async with httpx.AsyncClient(

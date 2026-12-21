@@ -112,7 +112,8 @@ async def test_cached_coding_dataset_rehomes_answers_for_validation(
     tmp_path: Path, monkeypatch,
 ) -> None:
     import zevo.engine.remote_datasets as remote
-    from zevo.code_benchmarks import externalize_code_answers, resolve_code_answer
+    from zevo.code_benchmarks import externalize_code_answers
+    from zevo.large_fields import resolve as resolve_code_answer
 
     monkeypatch.setenv("ZEVO_HOLDOUT_ROOT", str(tmp_path / "holdout"))
     monkeypatch.setenv(
@@ -151,7 +152,7 @@ async def test_cached_coding_dataset_rehomes_answers_for_validation(
         migrated = next(csv.DictReader(handle))
     assert n_rows == 1
     assert "reused cached" in note
-    assert migrated["private_tests"].startswith("zevo-code-answer:validation:v1:")
+    assert migrated["private_tests"].startswith("zevo-large-field:validation:v1:")
     monkeypatch.setenv("ZEVO_HOLDOUT_ROOT", str(tmp_path / "unmounted"))
     assert json.loads(resolve_code_answer(migrated["private_tests"])) == {
         "input": ["2 3\n"], "output": ["5\n"],
@@ -232,8 +233,8 @@ async def test_materialize_prefers_one_parquet_shard_over_many_row_requests(
 
 
 @pytest.mark.parametrize("scope,prefix", [
-    ("test", "zevo-code-answer:v1:"),
-    ("validation", "zevo-code-answer:validation:v1:"),
+    ("test", "zevo-large-field:test:v1:"),
+    ("validation", "zevo-large-field:validation:v1:"),
 ])
 def test_livecodebench_parquet_streams_private_answers_to_sidecars(
     tmp_path: Path, monkeypatch, scope: str, prefix: str,
@@ -241,9 +242,10 @@ def test_livecodebench_parquet_streams_private_answers_to_sidecars(
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    from zevo.code_benchmarks import resolve_code_answer
+    from zevo.large_fields import resolve as resolve_code_answer
     import zevo.engine.remote_datasets as remote
 
+    monkeypatch.setenv("ZEVO_LARGE_FIELD_BYTES", "1024")
     monkeypatch.setenv("ZEVO_HOLDOUT_ROOT", str(tmp_path / "holdout"))
     monkeypatch.setenv(
         "ZEVO_VALIDATION_CODE_ANSWERS_ROOT",
@@ -534,15 +536,16 @@ async def test_rows_fallback_retries_429_with_retry_after(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scope,prefix", [
-    ("test", "zevo-code-answer:v1:"),
-    ("validation", "zevo-code-answer:validation:v1:"),
+    ("test", "zevo-large-field:test:v1:"),
+    ("validation", "zevo-large-field:validation:v1:"),
 ])
 async def test_rows_fallback_preserves_code_answer_sidecars(
     tmp_path: Path, monkeypatch, scope: str, prefix: str,
 ) -> None:
-    from zevo.code_benchmarks import resolve_code_answer
+    from zevo.large_fields import resolve as resolve_code_answer
     import zevo.engine.remote_datasets as remote
 
+    monkeypatch.setenv("ZEVO_LARGE_FIELD_BYTES", "1024")
     monkeypatch.setenv("ZEVO_HOLDOUT_ROOT", str(tmp_path / "holdout"))
     monkeypatch.setenv(
         "ZEVO_VALIDATION_CODE_ANSWERS_ROOT",

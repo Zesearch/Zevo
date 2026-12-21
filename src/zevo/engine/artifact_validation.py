@@ -63,6 +63,8 @@ def _absolute_file(value: str | Path, *, label: str) -> Path:
 
 
 def _normalise_cell(value: Any) -> Any:
+    from zevo.large_fields import resolve
+    value = resolve(value)
     # pandas represents an empty parquet cell as NaN.  Treat it like the empty
     # value it encodes, without treating an ordinary empty string as invalid.
     if isinstance(value, float) and math.isnan(value):
@@ -304,6 +306,9 @@ def materialize_system_scoring_artifacts(
         suffix = ".jsonl"
     questions = Path(out_dir) / f"validation_questions{suffix}"
     _write_records(questions, columns=question_columns, rows=question_rows)
+    from zevo.large_fields import has_references, restore_csv
+    if has_references(questions):
+        restore_csv(questions, questions)
     # Reopen the answer-free output for profile inference, not the full source.
     _, question_rows = _read_records(questions, label="questions-only data")
 
@@ -382,6 +387,7 @@ def semantic_record_fingerprints(
 ) -> set[str]:
     """Return opaque exact semantic identities for one tabular population."""
     path = _absolute_file(source, label="scoring source")
+    from zevo.large_fields import resolve
     excluded = set(excluded_fields)
     fingerprints: set[str] = set()
     if path.suffix.lower() == ".csv":
@@ -391,7 +397,7 @@ def semantic_record_fingerprints(
         with path.open("r", encoding="utf-8-sig", newline="") as handle:
             for row in csv.DictReader(handle):
                 semantic = {
-                    key: value for key, value in row.items() if key not in excluded
+                    key: resolve(value) for key, value in row.items() if key not in excluded
                 }
                 fingerprint = _semantic_fingerprint(semantic, version=semantic_fingerprint_version)
                 if fingerprint:
@@ -400,7 +406,7 @@ def semantic_record_fingerprints(
     _, rows = _read_records(path, label="scoring source")
     for row in rows:
         fingerprint = _semantic_fingerprint({
-            key: value for key, value in row.items() if key not in excluded
+            key: resolve(value) for key, value in row.items() if key not in excluded
         }, version=semantic_fingerprint_version)
         if fingerprint:
             fingerprints.add(fingerprint)
@@ -410,12 +416,13 @@ def semantic_record_fingerprints(
 def scoring_record_shingles(source: str, *, excluded_fields: Sequence[str] = ()) -> list[list[str]]:
     """Engine-only, answer-free opaque n-gram sets; matches the audited policy."""
     path = _absolute_file(source, label="scoring source")
+    from zevo.large_fields import resolve
     excluded = set(excluded_fields)
     groups: set[tuple[str, ...]] = set()
     def add(rows):
         for row in rows:
             groups.update(tuple(g) for g in scoring_shingles(
-                {k: v for k, v in row.items() if k not in excluded}))
+                {k: resolve(v) for k, v in row.items() if k not in excluded}))
     if path.suffix.lower() == ".csv":
         _allow_large_csv_fields()
         with path.open(encoding="utf-8-sig", newline="") as handle:
