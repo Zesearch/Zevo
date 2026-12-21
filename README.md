@@ -28,9 +28,9 @@
 ## Table of Contents
 
 - [Overview](#overview)
-  - [OLMo 32B instruction tuning](#olmo-32b-instruction-tuning)
-  - [Results across 14 runs](#results-across-14-runs)
-  - [From objective to model](#from-objective-to-model)
+  - [Zevo Introduction](#zevo-introduction)
+  - [OLMo 32B Instruction-Tuning Results](#olmo-32b-instruction-tuning-results)
+  - [Overall Results](#overall-results)
 - [Agentic Workflow](#agentic-workflow)
 - [Zevo Demo](#zevo-demo)
 - [Interfaces](#interfaces)
@@ -43,23 +43,9 @@
 
 ## Overview
 
-Zevo is a self-improving system that uses multi-agent collaboration to autonomously evolve language models toward a user-defined objective.
+### Zevo Introduction
 
-### OLMo 32B instruction tuning
-
-Zevo’s average score across 16 held-out benchmarks was very close to that of Ai2’s human-trained model.
-
-![Starting from OLMo-3-1125-32B at 27.17%, Ai2’s human experts reach 48.37% and the fully automated Zevo 32B Instruct reaches 48.18% across 16 held-out benchmarks.](figs/olmo-32b-comparison.svg)
-
-### Results across 14 runs
-
-The upper panels compare held-out scores with starting models and human-trained references across instruction tuning, math, medicine, and law. The lower panels show how Zevo evaluates improvements and how researchers can inspect a run.
-
-![Figure 1 from the Zevo paper, summarizing results across instruction tuning, math, medicine, and law, alongside the evaluation framework and platform](figs/paper-figure-1.png)
-
-### From objective to model
-
-In a human-led workflow, researchers select data, configure training, and use evaluation results to plan the next experiment. With Zevo, researchers specify the objective and can delegate this loop to the system.
+Zevo is a multi-agent system for autonomous language model development. Traditional model development requires substantial human effort at every iteration. Researchers select data and training methods, run experiments, evaluate results, and decide what to try next. With Zevo, researchers only need to specify the objective. Zevo handles the remaining steps autonomously and returns an evolved model.
 
 ![Human-led model training compared with Zevo](figs/human-vs-zevo.png)
 
@@ -78,9 +64,21 @@ In a human-led workflow, researchers select data, configure training, and use ev
 - 🔒 **Secure**
   - Zevo keeps secrets and private run state in the local deployment and provides sandbox mode with explicitly scoped agent permissions.
 - 🔍 **Transparent**
-  - Zevo records every decision, configuration, dataset, model, prediction, score, log, and artifact.
+  - Zevo records every decision, configuration, dataset, model, prediction, score, log, and artifact. Its interactive web platform makes these records easy to explore, from a run’s score curve to the messages and tool calls behind each agent action.
 - ♻️ **Resilient**
   - Zevo uses schema, artifact, and heuristic checks to detect failures, automatically repairs recoverable issues, and safely resumes the workflow.
+
+### OLMo 32B Instruction-Tuning Results
+
+Zevo’s average score across 16 held-out benchmarks was very close to that of Ai2’s human-trained model.
+
+![Starting from OLMo-3-1125-32B at 27.17%, Ai2’s human experts reach 48.37% and the fully automated Zevo 32B Instruct reaches 48.18% across 16 held-out benchmarks.](figs/olmo-32b-comparison.svg)
+
+### Overall Results
+
+The upper panels compare held-out scores with starting models and human-trained references across instruction tuning, math, medicine, and law. The lower panels show how Zevo evaluates improvements and how researchers can inspect a run.
+
+![Figure 1 from the Zevo paper, summarizing results across instruction tuning, math, medicine, and law, alongside the evaluation framework and platform](figs/paper-figure-1.png)
 
 ## Agentic Workflow
 
