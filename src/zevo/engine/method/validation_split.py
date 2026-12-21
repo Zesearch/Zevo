@@ -217,8 +217,26 @@ def _order_key(row: dict[str, str], index: int) -> tuple[str, int]:
     made every key depend on file position, which is exactly the reorder
     instability the content hash exists to prevent.
     """
-    payload = json.dumps(row, sort_keys=True, ensure_ascii=False)
-    return (hashlib.sha256(payload.encode()).hexdigest(), index)
+    from zevo.large_fields import legacy_token, text_chunks
+    # Exactly json.dumps(sort_keys=True, ensure_ascii=False), but stream blob
+    # strings rather than inflating the largest answer in the API worker.
+    digest = hashlib.sha256()
+    digest.update(b"{")
+    for offset, key in enumerate(sorted(row)):
+        if offset:
+            digest.update(b", ")
+        digest.update(json.dumps(key, ensure_ascii=False).encode())
+        digest.update(b": ")
+        value = row[key]
+        if legacy_token(value) is not None:
+            digest.update(b'"')
+            for chunk in text_chunks(value):
+                digest.update(json.dumps(chunk, ensure_ascii=False)[1:-1].encode())
+            digest.update(b'"')
+        else:
+            digest.update(json.dumps(value, sort_keys=True, ensure_ascii=False).encode())
+    digest.update(b"}")
+    return (digest.hexdigest(), index)
 
 
 def _n_validation(total: int) -> int:
@@ -300,10 +318,11 @@ def carve(
     # such rows), so the unit of the carve is the identity, not the row: walk
     # the shuffle and take every row that asks the same question together.
     from zevo.engine.remote_training_data import _semantic_fingerprint
+    from zevo.large_fields import resolve as resolve_large_field, rehome_csv
 
     answers = set(answer_cols)
     identity = [
-        _semantic_fingerprint({k: v for k, v in row.items() if k not in answers})
+        _semantic_fingerprint({k: resolve_large_field(v) for k, v in row.items() if k not in answers})
         or f"\0{i}"
         for i, row in enumerate(rows)
     ]
@@ -324,6 +343,8 @@ def carve(
     suffix = {"json": ".json", "jsonl": ".jsonl"}.get(fmt, ".csv")
     val_path = out / f"validation{suffix}"
     _write_table(val_path, columns, val_rows, fmt)
+    if fmt == "csv":
+        rehome_csv(val_path, scope="validation")
 
     result = CarveResult(
         validation_set=str(val_path),
