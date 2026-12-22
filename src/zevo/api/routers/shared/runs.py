@@ -211,8 +211,10 @@ class RunSummary(BaseModel):
     max_cost_usd: float = 0.0
     # Run-only wall-clock cap in hours. 0.0 = unlimited.
     max_runtime_hours: float = 0.0
-    # Slurm PENDING time has its own cap and is excluded from duration_s.
+    # Queue latency has its own cap. Only queue-only time is excluded from
+    # duration_s; parallel workload execution continues the Run clock.
     max_queue_wait_hours: float = 0.0
+    # Effective queue-only deduction, also used by the browser's live clock.
     queue_wait_seconds: int = 0
     queue_waiting: bool = False
     # Actual spend (LLM + GPU) and elapsed wall-clock (finished-started, or
@@ -860,49 +862,32 @@ def _duration_s(r: Run) -> int | None:
 async def _queue_wait_state_for_runs(
     db: AsyncSession, runs: list[Run],
 ) -> tuple[dict[str, int], set[str]]:
-    """Merged cluster provision→ready seconds and actively queued Runs."""
+    """Queue-only seconds and Runs currently waiting without execution."""
     from datetime import datetime, timezone
+    from collections import defaultdict
     from zevo.db import InfraInstance
+    from zevo.engine.observe.runtime import queue_timing
     ids = [run.id for run in runs]
     if not ids:
         return {}, set()
-    rows = (await db.execute(
-        select(InfraInstance.run_id, InfraInstance.created_at, InfraInstance.ready_at, InfraInstance.released_at).where(
-            InfraInstance.run_id.in_(ids), InfraInstance.provider == "cluster",
-        )
-    )).all()
+    # Do not fetch whole metadata: it can contain complete scripts/configs.
+    rows = (await db.execute(select(
+        InfraInstance.run_id, InfraInstance.provider, InfraInstance.created_at,
+        InfraInstance.ready_at, InfraInstance.released_at,
+        InfraInstance.meta["stage_started_at"].as_string().label("stage_start"),
+        InfraInstance.meta["scheduler_event_exit_at"].as_string().label("stage_exit"),
+        InfraInstance.meta["scheduler_state"].as_string().label("scheduler_state"),
+    ).where(InfraInstance.run_id.in_(ids), InfraInstance.provider == "cluster"))).all()
+    grouped = defaultdict(list)
+    for row in rows:
+        grouped[row.run_id].append(row)
     now = datetime.now(timezone.utc)
-    def aware(value: datetime) -> datetime:
-        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
-
-    bounds = {
-        run.id: (
-            aware(run.started_at) if run.started_at else now,
-            aware(run.finished_at) if run.finished_at else now,
-        )
-        for run in runs
-    }
-    grouped: dict[str, list[tuple[datetime, datetime]]] = {}
-    waiting: set[str] = set()
-    for item in rows:
-        start_bound, end_bound = bounds.get(item.run_id, (None, now))
-        if not item.created_at or not start_bound:
-            continue
-        start = max(aware(item.created_at), start_bound)
-        end = min(aware(item.ready_at or item.released_at or end_bound), end_bound)
-        if end > start:
-            grouped.setdefault(str(item.run_id), []).append((start, end))
-        if item.ready_at is None and item.released_at is None:
-            waiting.add(str(item.run_id))
-    out: dict[str, int] = {}
-    for run_id, spans in grouped.items():
-        merged: list[tuple[datetime, datetime]] = []
-        for start, end in sorted(spans):
-            if not merged or start > merged[-1][1]:
-                merged.append((start, end))
-            else:
-                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
-        out[run_id] = max(0, int(sum((b - a).total_seconds() for a, b in merged)))
+    out, waiting = {}, set()
+    for run in runs:
+        timing = queue_timing(run.started_at, run.finished_at, grouped[run.id], now=now)
+        out[run.id] = int(timing.excluded_seconds)
+        if timing.waiting_only:
+            waiting.add(run.id)
     return out, waiting
 
 
@@ -911,11 +896,10 @@ async def _cost_and_duration(db: AsyncSession, r: Run) -> tuple[float, int | Non
     now-started while running)."""
     from datetime import datetime, timezone
     from zevo.engine.cost.budget import snapshot_for_run
-    queue_wait_s = 0
     try:
         snap = await snapshot_for_run(db, r.id)
         cost = round(float(snap.spent_usd), 2)
-        queue_wait_s = max(0, int(snap.queue_wait_hours * 3600))
+        return cost, int(snap.elapsed_runtime_hours * 3600) if r.started_at else None
     except Exception:
         cost = 0.0
     dur: int | None = None
@@ -924,7 +908,7 @@ async def _cost_and_duration(db: AsyncSession, r: Run) -> tuple[float, int | Non
         end = r.finished_at or datetime.now(timezone.utc)
         if end.tzinfo is None:
             end = end.replace(tzinfo=timezone.utc)
-        dur = max(0, int((end - started).total_seconds()) - queue_wait_s)
+        dur = max(0, int((end - started).total_seconds()))
     return cost, dur
 
 

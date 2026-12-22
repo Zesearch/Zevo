@@ -253,31 +253,12 @@ async def snapshot_for_run(session: AsyncSession, run_id: str) -> BudgetSnapshot
     started = aware(run.started_at) if run.started_at else now
     runtime_end = aware(run.finished_at) if run.finished_at else now
     raw_elapsed_h = max(0.0, (runtime_end - started).total_seconds() / 3600.0)
-    # Slurm PENDING time is resource acquisition latency, not experiment
-    # runtime. Merge intervals so retries/overlapping bookkeeping rows cannot
-    # subtract the same wall-clock second twice.
-    queue_intervals: list[tuple[datetime, datetime]] = []
-    for instance in rows:
-        if (instance.provider or "").strip().lower() != "cluster" or not instance.created_at:
-            continue
-        q_start = aware(instance.created_at)
-        q_end_raw = instance.ready_at or instance.released_at or runtime_end
-        q_end = min(aware(q_end_raw), runtime_end)
-        q_start = max(q_start, started)
-        if q_end > q_start:
-            queue_intervals.append((q_start, q_end))
-    queue_intervals.sort(key=lambda span: span[0])
-    merged: list[tuple[datetime, datetime]] = []
-    for q_start, q_end in queue_intervals:
-        if not merged or q_start > merged[-1][1]:
-            merged.append((q_start, q_end))
-        else:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], q_end))
-    queue_wait_h = sum(
-        (q_end - q_start).total_seconds() / 3600.0
-        for q_start, q_end in merged
-    )
-    elapsed_h = max(0.0, raw_elapsed_h - queue_wait_h)
+    # Queue limits still measure acquisition latency, including parallel waits.
+    # Runtime excludes only queue periods without another executing workload.
+    from zevo.engine.observe.runtime import queue_timing
+    timing = queue_timing(run.started_at, run.finished_at, rows, now=now)
+    queue_wait_h = timing.queue_seconds / 3600.0
+    elapsed_h = max(0.0, raw_elapsed_h - timing.excluded_seconds / 3600.0)
     runtime_cap = float(run.max_runtime_hours or 0.0)
     queue_cap = float(run.max_queue_wait_hours or 0.0)
     runtime_remaining = runtime_cap - elapsed_h if runtime_cap > 0 else 0.0
