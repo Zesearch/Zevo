@@ -1554,6 +1554,10 @@ class RunSetupProgressResponse(BaseModel):
     label: str = ""
     run_id: str = ""
     error: str = ""
+    detail: str = ""
+    processed_bytes: int = 0
+    total_bytes: int = 0
+    processed_rows: int = 0
 
 
 @router.get("/run-setups/{setup_id}", response_model=RunSetupProgressResponse)

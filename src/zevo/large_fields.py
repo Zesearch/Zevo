@@ -99,18 +99,43 @@ def resolve(value: object) -> object:
     return value
 
 
-def rehome_csv(path: str | Path, *, scope: CodeAnswerScope) -> None:
+def rehome_csv(path: str | Path, *, scope: CodeAnswerScope, progress=None,
+               temporary_path: str | Path | None = None) -> None:
     from zevo.engine.method.validation_split import _allow_large_csv_fields
     _allow_large_csv_fields()
     source = Path(path)
-    tmp = source.with_name(f".{source.name}.{uuid4().hex}.tmp")
+    # A cached CSV already in this scope needs no parse/rewrite. Scan bounded
+    # byte chunks first; never load large cells merely to inspect their scope.
+    other = "validation" if scope == "test" else "test"
+    needles = [(PREFIX + other + ":").encode(), _answer_prefix(other).encode()]
+    tail = b""
+    processed = 0
+    total = source.stat().st_size
+    needs_rehome = False
+    with source.open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            data = tail + chunk
+            processed += len(chunk)
+            if progress:
+                progress("Checking cached data", processed=processed, total=total)
+            if any(needle in data for needle in needles):
+                needs_rehome = True
+                break
+            tail = data[-128:]
+    if not needs_rehome:
+        return
+    tmp = Path(temporary_path) if temporary_path else source.with_name(f".{source.name}.{uuid4().hex}.tmp")
     try:
         with source.open(encoding="utf-8-sig", newline="") as src, tmp.open("w", encoding="utf-8", newline="") as dst:
             reader = csv.reader(src)
             writer = csv.writer(dst)
+            rows = 0
             for row in reader:
                 writer.writerow([_generic(_rehome_token(token, scope=scope))
                                  if (token := legacy_token(cell)) else cell for cell in row])
+                rows += 1
+                if progress:
+                    progress("Preparing dataset references", rows=max(0, rows - 1))
         os.replace(tmp, source)
     finally:
         tmp.unlink(missing_ok=True)

@@ -299,7 +299,7 @@ def _cache_identity(
 
 
 def _cached_materialization(
-    *, entry: Path, identity: dict[str, object], out_dir: str,
+    *, entry: Path, identity: dict[str, object], out_dir: str, progress=None,
 ) -> tuple[str, list[str], int, str] | None:
     ttl = _cache_ttl_seconds()
     data_path = entry / "dataset.csv"
@@ -337,7 +337,19 @@ def _cached_materialization(
         out = Path(out_dir)
         out.mkdir(parents=True, exist_ok=True)
         path = out / "validation.csv"
-        shutil.copy2(data_path, path)
+        temporary = out / ".validation.csv.copying"
+        try:
+            size = data_path.stat().st_size
+            copied = 0
+            with data_path.open("rb") as src, temporary.open("wb") as dst:
+                while chunk := src.read(1024 * 1024):
+                    dst.write(chunk)
+                    copied += len(chunk)
+                    if progress:
+                        progress("Copying cached data", processed=copied, total=size)
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
         cfg = str(meta.get("resolved_config") or "")
         spl = str(meta.get("resolved_split") or "")
         scope = "all" if int(identity["limit"]) <= 0 else "the first"
@@ -740,6 +752,8 @@ async def _materialize_parquet(
     cache_entry: Path, limit: int,
     answer_scope: Literal["test", "validation"] = "test",
 ) -> tuple[str, list[str], int]:
+    from zevo.engine.run.setup_progress import detail
+    detail("Downloading dataset files")
     shards = await _parquet_shards(client, hub_id, config, split)
     persistent = _cache_ttl_seconds() > 0
     shard_root = (
@@ -756,6 +770,7 @@ async def _materialize_parquet(
         paths.append(await _download_parquet_shard(client, shard, target))
     completed = False
     try:
+        detail("Converting dataset")
         # Native decoding and giant-cell conversion must not hold the API
         # worker's GIL/health-check thread. A killed child is an explicit setup
         # error, not an invitation to retry the same data through the rows API.
@@ -972,19 +987,18 @@ async def materialize(
         limit=limit,
         token=token,
     )
-    cached = _cached_materialization(
+    from zevo.engine.dataset_cache_worker import prepare_cache
+    cached = await prepare_cache(
         entry=cache_entry,
         identity=cache_identity,
         out_dir=out_dir,
+        scope=answer_scope,
     )
     if cached is not None:
-        from zevo.large_fields import rehome_csv
-        try:
-            await asyncio.to_thread(rehome_csv, cached[0], scope=answer_scope)
-        except (OSError, ValueError, TypeError) as exc:
-            raise MaterializeError(f"cannot restore cached large fields for {answer_scope}: {exc}") from exc
         return cached
 
+    from zevo.engine.run.setup_progress import detail
+    detail("Resolving dataset source")
     async with httpx.AsyncClient(
         timeout=30.0,
         follow_redirects=True,
@@ -1004,6 +1018,7 @@ async def materialize(
             )
             route = "Parquet"
         except _ParquetUnavailable as exc:
+            detail("Downloading dataset rows")
             log.warning(
                 "Hugging Face Parquet unavailable for %s (%s/%s); falling "
                 "back to rows API: %s",
@@ -1023,7 +1038,8 @@ async def materialize(
             )
             route = "rows API"
 
-    _store_materialization(
+    detail("Saving prepared data")
+    await asyncio.to_thread(_store_materialization,
         entry=cache_entry,
         identity=cache_identity,
         source=Path(path),
