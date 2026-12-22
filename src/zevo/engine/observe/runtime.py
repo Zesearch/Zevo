@@ -4,6 +4,11 @@ from datetime import datetime, timezone
 from typing import Iterable
 
 
+_TERMINAL = {
+    "BOOT_FAIL", "CANCELLED", "COMPLETED", "DEADLINE", "FAILED",
+    "NODE_FAIL", "OUT_OF_MEMORY", "PREEMPTED", "REVOKED", "TIMEOUT",
+}
+
 def _date(value):
     if not value:
         return None
@@ -40,8 +45,8 @@ def queue_timing(started_at, finished_at, rows: Iterable, *, now=None) -> QueueT
     """Keep raw queue latency for queue limits; exclude only idle queue time.
 
     Rows may be ORM objects or narrow query rows. A retained allocation is not
-    proof of execution: use workload start/exit markers, or a live RUNNING
-    observation. Missing historical markers do not invent execution time.
+    proof of execution: use workload markers or scheduler observations.
+    A missing EXITED event must not discard previously observed execution.
     """
     now = _date(now) or datetime.now(timezone.utc)
     start = _date(started_at)
@@ -66,9 +71,19 @@ def queue_timing(started_at, finished_at, rows: Iterable, *, now=None) -> QueueT
         state = str(field("scheduler_state", "scheduler_state") or "").upper()
         stage_start = _date(field("stage_start", "stage_started_at"))
         stage_exit = _date(field("stage_exit", "scheduler_event_exit_at"))
+        terminal_at = _date(field("terminal_observed", "workload_terminal_observed_at"))
+        terminal = state in _TERMINAL
+        if terminal and not stage_exit and not terminal_at:
+            # Older jobs predate the immutable terminal-observation timestamp.
+            # Poll/release times bound completion, with polling-latency precision.
+            # Use the earliest evidence, never now or a later allocation release.
+            candidates = [_date(field("monitor_last", "monitor_last_at")), released]
+            candidates = [value for value in candidates if value is not None]
+            terminal_at = min(candidates) if candidates else None
         live = state == "RUNNING" and released is None and stage_exit is None
-        execution_start = stage_start or (ready if live else None)
-        execution_end = stage_exit or (end if live else None)
+        per_submission = field("allocation_mode", "gpu_allocation_mode") == "per_submission"
+        execution_start = stage_start or (ready if live or (terminal and per_submission) else None)
+        execution_end = stage_exit or (terminal_at if terminal else None) or (end if live else None)
         if execution_start and execution_end and execution_end > execution_start:
             executing.append((max(start, execution_start), min(end, execution_end)))
         running |= bool(live and execution_start and execution_start <= now)
