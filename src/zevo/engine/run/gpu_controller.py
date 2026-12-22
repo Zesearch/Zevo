@@ -63,7 +63,9 @@ REQUEST_KEYS = set(REQUEST_ENV.values()) | {
     "SLURM_MEM_BIND_TYPE", "SLURM_MEM_BIND_VERBOSE",
 }
 
-def workload_command(script, env):
+def workload_command(script, env, shape=None):
+    allocation_nodes = int(env.get("SLURM_JOB_NUM_NODES") or env.get("SLURM_NNODES") or "1")
+    allocation_nodelist = env.get("SLURM_JOB_NODELIST", "")
     options, resources = [], {}
     aliases = {"c": "cpus-per-task", "n": "ntasks", "N": "nodes", "G": "gpus"}
     for line in script.read_text().splitlines():
@@ -124,13 +126,35 @@ def workload_command(script, env):
             raise ValueError("conflicting workload CPU/TRES requests")
         env["SLURM_TRES_PER_TASK"] = ",".join(
             ["cpu=" + cpus, *[v for v in tres if not v.startswith("cpu=")]])
-    if not options:
+    topology = {}
+    wrapper_gpu_args = []
+    if allocation_nodes > 1:
+        if not shape:
+            raise ValueError("multi-node controller requires a workload topology")
+        nodes, total = int(shape["nodes"]), int(shape["num_gpus"])
+        if nodes < 1 or nodes > allocation_nodes or total < nodes or total % nodes:
+            raise ValueError("workload topology does not fit retained nodes")
+        listed = subprocess.run(["scontrol", "show", "hostnames", allocation_nodelist],
+                                capture_output=True, text=True, timeout=10, check=True)
+        hosts = listed.stdout.split()
+        if len(hosts) != allocation_nodes or len(set(hosts)) != allocation_nodes:
+            raise ValueError("cannot verify the allocation node list")
+        # The launcher runs on one of the selected hosts. Nested srun launches
+        # the actual distributed workers; plain single-node programs never see
+        # the remaining nodes as their assigned workload topology.
+        topology = {"SLURM_JOB_NODELIST": ",".join(hosts[:nodes]),
+                    "SLURM_NODELIST": ",".join(hosts[:nodes]),
+                    "SLURM_JOB_NUM_NODES": str(nodes), "SLURM_NNODES": str(nodes)}
+        env.update(topology)
+        wrapper_gpu_args = ["--nodelist=" + hosts[0], "--gpus-per-node=" + str(total // nodes)]
+    if not options and allocation_nodes == 1:
         return ["bash", str(script)]
     # The outer step launches one shell, not the training task topology.
     # Restore requested inputs inside that shell for nested srun, after Slurm
     # has set its own step environment. Never overwrite task/rank identities
     # or GPU visibility produced by Slurm.
     requested = {k: v for k, v in env.items() if k in REQUEST_KEYS}
+    requested.update(topology)
     restore = "unset " + " ".join(sorted(REQUEST_KEYS)) + "; "
     if requested:
         restore += "export " + " ".join(k + "=" + shlex.quote(v) for k, v in sorted(requested.items())) + "; "
@@ -147,7 +171,7 @@ def workload_command(script, env):
     # The wrapper shares the existing allocation's memory; per-worker memory
     # accounting belongs to the inner step, just like its task/GPU topology.
     return ["srun", "--overlap", "--nodes=1", "--ntasks=1", "--mem=0",
-            *cpu_args, "--kill-on-bad-exit=1", *options,
+            *cpu_args, *wrapper_gpu_args, "--kill-on-bad-exit=1", *options,
             "bash", "-c", restore, "zevo-workload", str(script)]
 
 def stop_slurm_steps():
@@ -202,6 +226,48 @@ def stop_marked_workers(attempt):
     cleanup_error("marked worker PIDs still present after SIGKILL: %s" % found)
     return False
 
+def stop_remote_marked_workers(attempt):
+    # Slurm cleans step cgroups across nodes. Also check escaped, marked
+    # processes on every host before advertising this allocation as reusable.
+    nodes = int(os.environ.get("SLURM_JOB_NUM_NODES") or os.environ.get("SLURM_NNODES") or "1")
+    if nodes == 1:
+        return True
+    program = r"""
+import os, pathlib, signal, sys, time
+marker = ('ZEVO_GPU_ATTEMPT=' + sys.argv[1]).encode()
+for _ in range(20):
+    found = []
+    for p in pathlib.Path('/proc').iterdir():
+        if not p.name.isdigit() or int(p.name) == os.getpid(): continue
+        try:
+            if marker in (p / 'environ').read_bytes().split(b'\0'): found.append(int(p.name))
+        except (FileNotFoundError, ProcessLookupError): pass
+        except PermissionError:
+            # Other users' processes are not this controller's workers.
+            try:
+                if p.stat().st_uid == os.getuid(): raise
+            except (FileNotFoundError, ProcessLookupError): pass
+    if not found: sys.exit(0)
+    for pid in found:
+        try: os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError: pass
+    time.sleep(.1)
+sys.exit(1)
+"""
+    env = {k: v for k, v in os.environ.items() if k not in REQUEST_KEYS}
+    env.pop("ZEVO_GPU_ATTEMPT", None)
+    try:
+        checked = subprocess.run(["srun", "--overlap", "--nodes=" + str(nodes),
+            "--ntasks=" + str(nodes), "--ntasks-per-node=1", "--cpus-per-task=1",
+            "--gres=none", "--mem=0", "--kill-on-bad-exit=1",
+            "python3", "-c", program, attempt], env=env, capture_output=True, text=True, timeout=45)
+        if checked.returncode:
+            cleanup_error("multi-node marked-worker check failed: " + checked.stderr.strip())
+        return checked.returncode == 0
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        cleanup_error("multi-node worker verification unavailable: " + str(exc))
+        return False
+
 last_work = time.monotonic()
 while not stopping:
     if (root / "release").exists(): break
@@ -238,7 +304,7 @@ while not stopping:
         with open(log_out, "a") as out, open(log_err, "a") as err:
             print("__ATTEMPT__:%s:%s@%s" % (request["ticket_id"], request_path.stem, time.time()), file=out, flush=True)
             print("__PHASE__:%s:starting_workload@%s" % (request["ticket_id"], time.time()), file=out, flush=True)
-            child = subprocess.Popen(workload_command(script, env), cwd=request["cwd"],
+            child = subprocess.Popen(workload_command(script, env, request.get("workload_resources")), cwd=request["cwd"],
                                      env=env, stdout=out, stderr=err, start_new_session=True)
             while child.poll() is None:
                 if stopping or (root / "cancel" / request_path.stem).exists():
@@ -259,7 +325,8 @@ while not stopping:
             except ProcessLookupError: pass
             child.wait()
             child = None
-    if not stop_slurm_steps() or not stop_marked_workers(request_path.stem):
+    if (not stop_slurm_steps() or not stop_marked_workers(request_path.stem)
+            or not stop_remote_marked_workers(request_path.stem)):
         # Do not publish a reusable outcome if remote workers might survive.
         # Ending the batch job makes Slurm release the entire allocation.
         diagnostic = root / ("cleanup-failure-" + request_path.name)
@@ -299,6 +366,64 @@ async def read_controller_headers(info, directory):
     return response.get("stdout", "")
 
 
+def allocation_topology_headers(body, shape):
+    """Acquire the envelope, even when the first workload uses fewer nodes.
+
+    Keep placement/account/container and CPU/RAM directives. Preserve the
+    workload's per-node task count; replace only allocation GPU/node requests.
+    Parse combined and short SBATCH options, not just one-option-per-line files.
+    """
+    remove = {"nodes", "ntasks", "ntasks-per-node", "ntasks-per-gpu", "gpus", "gpus-per-node", "gpus-per-task", "gpus-per-socket", "gres"}
+    topology = {}
+    gpu_type = re.search(r"(?:--gres[= ]gpu:|--gpus(?:-per-node|-per-task)?[= ])([A-Za-z][\w-]*):\d+", body)
+    lines = []
+    for line in body.splitlines():
+        if not line.startswith("#SBATCH"):
+            lines.append(line)
+            continue
+        tokens = shlex.split(line[len("#SBATCH"):], comments=True)
+        kept = []
+        changed = False
+        i = 0
+        while i < len(tokens):
+            token = tokens[i]
+            name = token[2:].split("=", 1)[0] if token.startswith("--") else ""
+            short = len(token) >= 2 and token[:2] in {"-N", "-G", "-n"}
+            if name in remove or short:
+                changed = True
+                key = {"-N": "nodes", "-n": "ntasks", "-G": "gpus"}.get(token[:2], name)
+                value = token.split("=", 1)[1] if "=" in token else (token[2:] if short else "")
+                if (token.startswith("--") and "=" not in token) or (short and len(token) == 2):
+                    i += 1
+                    value = tokens[i]
+                topology[key] = value
+                if key == "gres":
+                    other_resources = [item for item in value.split(",")
+                                       if item.split(":", 1)[0] != "gpu"]
+                    if other_resources:
+                        kept.append("--gres=" + ",".join(other_resources))
+            else:
+                kept.append(token)
+            i += 1
+        if kept:
+            def render(token):
+                if token.startswith("--") and "=" in token:
+                    key, value = token.split("=", 1)
+                    return key + "=" + shlex.quote(value)
+                return shlex.quote(token)
+            lines.append("#SBATCH " + " ".join(map(render, kept)) if changed else line)
+    typed = (gpu_type[1] + ":") if gpu_type else ""
+    original_nodes = int(topology.get("nodes", "1"))
+    tasks_per_node = int(topology.get("ntasks-per-node") or
+                         (int(topology["ntasks-per-gpu"]) * shape.gpus_per_node
+                          if "ntasks-per-gpu" in topology else
+                          math.ceil(int(topology.get("ntasks", "1")) / original_nodes)))
+    lines[1:1] = [f"#SBATCH --nodes={shape.nodes}",
+                  f"#SBATCH --ntasks-per-node={tasks_per_node}",
+                  f"#SBATCH --gpus-per-node={typed}{shape.gpus_per_node}"]
+    return "\n".join(lines) + "\n"
+
+
 def controller_script(stage_script: str, directory: str, *, idle_seconds: int = 1800, single_workload: bool = False, env_setup: str = "") -> str:
     """Run the controller on the host; container directives belong to each step."""
     from zevo.engine.run.remote_jobs import _slurm_cli_bootstrap_command
@@ -317,15 +442,19 @@ def controller_script(stage_script: str, directory: str, *, idle_seconds: int = 
         "command -v python3 >/dev/null || { echo 'allocation controller requires python3 after env_setup' >&2; exit 127; }",
         bootstrap,
         "command -v srun >/dev/null || { echo 'allocation controller requires host srun' >&2; exit 127; }",
+        "command -v scontrol >/dev/null || { echo 'allocation controller requires host scontrol' >&2; exit 127; }",
         "exec python3 -c " + shlex.quote(program) + " " + shlex.quote(directory)
         + " " + str(idle_seconds) + " " + str(int(single_workload)), "",
     ])
 
 
 def request_command(*, directory: str, request_id: str, script: str, sha256: str,
-                    ticket_id: str, run_id: str, cwd: str, stdout: str, stderr: str) -> str:
+                    ticket_id: str, run_id: str, cwd: str, stdout: str, stderr: str,
+                    workload_resources=None) -> str:
     payload = dict(script=script, sha256=sha256, ticket_id=ticket_id, run_id=run_id,
                    cwd=cwd, stdout=stdout, stderr=stderr)
+    if workload_resources is not None:
+        payload["workload_resources"] = workload_resources
     root = shlex.quote(directory)
     return (
         f"mkdir -p {root}/requests {root}/outcomes {root}/cancel && "
@@ -494,6 +623,10 @@ async def submit_workload(session, *, run, ticket, contract, info, heartbeat_id,
     from sqlalchemy import select
     from zevo.db import InfraInstance, Run, Ticket
     from zevo.engine.run.remote_jobs import _ssh, _slurm_cli_bootstrap_command, _slurm_login_command
+    from zevo.engine.run.allocation_resources import GpuShape, planned_allocation, retained_shape
+
+    workload_shape = GpuShape(contract.num_gpus, contract.nodes)
+    desired_shape = planned_allocation(contract, info, run.gpu_allocation_mode)
 
     # Serialize publication inside one Run, including two concurrently ready stages.
     await session.execute(select(Run).where(Run.id == run.id).with_for_update())
@@ -536,7 +669,10 @@ async def submit_workload(session, *, run, ticket, contract, info, heartbeat_id,
                 heartbeat_id=heartbeat_id, sha256=sha256, continuation=continuation)
         state = await _retained_allocation_state(info, row.instance_id)
         if run.gpu_allocation_mode == "per_submission" and state not in _TERMINAL_ALLOCATION_STATES:
-            raise ValueError("previous submission allocation is still active or terminating; retry after Slurm releases it")
+            if state in {"RUNNING", "PENDING", "CONFIGURING", "COMPLETING", "SUSPENDED"}:
+                return waiting_submission(blocker=ticket, contract=contract, info=info,
+                    heartbeat_id=heartbeat_id, sha256=sha256, continuation=continuation)
+            raise ValueError("cannot verify the previous submission allocation: " + state)
         if state in _TERMINAL_ALLOCATION_STATES:
             # The provider no longer owns the allocation. It is safe to replace it.
             from datetime import datetime, timezone
@@ -544,6 +680,11 @@ async def submit_workload(session, *, run, ticket, contract, info, heartbeat_id,
             row.release_reason = "retained allocation no longer live in Slurm"
             row.status = "released"
             continue
+        if meta.get("allocation_replan_pending") and state in {"RUNNING", "PENDING", "CONFIGURING", "COMPLETING"}:
+            # Retirement was requested, not confirmed. Never publish another
+            # workload or turn a normal draining interval into a stage failure.
+            return waiting_submission(blocker=ticket, contract=contract, info=info,
+                heartbeat_id=heartbeat_id, sha256=sha256, continuation=continuation)
         if state not in {"RUNNING", "PENDING", "CONFIGURING"}:
             raise ValueError("cannot verify the retained allocation: allocation is not reusable or terminal: " + state)
         if getattr(info.cluster, "reservation", ""):
@@ -551,8 +692,10 @@ async def submit_workload(session, *, run, ticket, contract, info, heartbeat_id,
             headers = meta.get("controller_script_snapshot") or await read_controller_headers(info, meta["controller_directory"])
             if script_reservations(headers or "") != [info.cluster.reservation]:
                 raise ValueError("retained allocation does not match the configured Slurm reservation")
-        if row.gpu_count < contract.num_gpus or int(meta.get("nodes", 1)) != contract.nodes:
-            raise ValueError("stage does not fit the retained run allocation; resource plan must cover all stages")
+        capacity = retained_shape(row)
+        if (capacity.nodes > 1 and capacity != workload_shape
+                and meta.get("controller_workload_launch") != "host_srun_v2"):
+            raise ValueError("legacy multi-node controller cannot safely lend node subsets; replace the allocation")
         # No concurrent commands on one set of GPUs. Keep waits in the backend
         # until the current stage (including repair and collect) has settled.
         for consumer in active_consumers:
@@ -576,6 +719,31 @@ async def submit_workload(session, *, run, ticket, contract, info, heartbeat_id,
                 return waiting_submission(blocker=train, contract=contract, info=info,
                     heartbeat_id=heartbeat_id, sha256=sha256, continuation=continuation)
             raise ValueError("retained allocation is busy with another stage")
+        # A newly published plan may change capacity, not just lifetime. Never
+        # resize in place or kill a live workload. In particular, ticket status
+        # alone is insufficient evidence that its processes have been reaped.
+        plan_changed = bool(meta.get("allocation_plan_ticket_id") and
+                            meta["allocation_plan_ticket_id"] != getattr(info, "ticket_id", ""))
+        explicit_resize = getattr(contract, "resource_plan_source", "") == "user instruction"
+        needs_resize = (not capacity.contains(workload_shape)
+                        or not capacity.contains(desired_shape)
+                        or ((plan_changed or explicit_resize) and capacity != desired_shape))
+        if needs_resize or meta.get("allocation_replan_pending"):
+            claims = [r for r in candidates if
+                      (r.meta or {}).get("controller_directory") == meta["controller_directory"]]
+            if any(not _workload_cleanup_confirmed(r) for r in claims):
+                return waiting_submission(blocker=ticket, contract=contract, info=info,
+                    heartbeat_id=heartbeat_id, sha256=sha256, continuation=continuation)
+            if state != "RUNNING":
+                raise ValueError("allocation resize requires an idle running allocation or an explicit restart instruction")
+            if publication is not None:
+                publication["attempted"] = True
+            release = await _ssh(info, upload_text_command(meta["controller_directory"] + "/release", "resource replan"))
+            if not release.get("ok"):
+                raise ValueError("could not release idle allocation for resource replan")
+            row.meta = {**meta, "allocation_replan_pending": desired_shape.metadata()}
+            return waiting_submission(blocker=ticket, contract=contract, info=info,
+                heartbeat_id=heartbeat_id, sha256=sha256, continuation=continuation)
         if continuation and continuation.get("source_job_id") == row.instance_id:
             # The worker already yielded for walltime. Do not send it back into
             # the same exhausted window. Release this idle owned controller;
@@ -599,7 +767,8 @@ async def submit_workload(session, *, run, ticket, contract, info, heartbeat_id,
     publish = request_command(directory=directory, request_id=heartbeat_id,
                               script=contract.remote_script_path, sha256=sha256,
                               ticket_id=ticket.id, run_id=run.id, cwd=contract.remote_work_dir,
-                              stdout=contract.stdout_path, stderr=contract.stderr_path)
+                              stdout=contract.stdout_path, stderr=contract.stderr_path,
+                              workload_resources=workload_shape.metadata())
     remote_script = shlex.quote(contract.remote_script_path)
     verify = (f"test -s {remote_script} && test \"$(sha256sum {remote_script} | awk '{{print $1}}')\" = "
               + shlex.quote(sha256) + " && ")
@@ -644,6 +813,8 @@ async def submit_workload(session, *, run, ticket, contract, info, heartbeat_id,
                         f"#SBATCH --cpus-per-task={cpus_per_task}\n"
                         f"#SBATCH --time={walltime['requested_minutes']}\n")
             body = "#!/bin/bash\n" + envelope + body
+        if desired_shape != workload_shape:
+            body = allocation_topology_headers(body, desired_shape)
         wrapper = controller_script(body, directory,
                                     idle_seconds=0 if run.gpu_allocation_mode == "per_run" else 1800,
                                     single_workload=run.gpu_allocation_mode == "per_submission",
@@ -673,7 +844,10 @@ async def submit_workload(session, *, run, ticket, contract, info, heartbeat_id,
     return job_id, {
         "controller_script_snapshot": "\n".join(line for line in controller_body.splitlines() if line.startswith("#SBATCH")),
         "controller_workload_launch": ((owner.meta or {}).get("controller_workload_launch", "legacy_bash")
-                                       if owner is not None else "host_srun_v1"),
+                                       if owner is not None else "host_srun_v2"),
+        "allocation_resources": (retained_shape(owner) if owner is not None else desired_shape).metadata(),
+        "allocation_plan_ticket_id": ((owner.meta or {}).get("allocation_plan_ticket_id", "")
+                                      if owner is not None else getattr(info, "ticket_id", "")),
         "allocation_walltime": walltime,
         "controller_directory": directory,
         "controller_outcome_path": outcome,

@@ -164,6 +164,14 @@ def _activation_block(input_payload: BaseModel) -> str:
     contract = getattr(input_payload, "activation_contract", {}) or {}
     mode = contract.get("gpu_allocation_mode", "")
     parts = []
+    if mode in {"per_run", "per_stage", "per_submission"}:
+        parts.append("Allocation lifetime does not determine node count. Current allocation "
+                     "capacity is not a permanent GPU limit. Select the training approach "
+                     "based on task needs and experimental evidence. If it requires different "
+                     "resources, consider revising the resource plan within user and provider "
+                     "limits through Orchestrator and Infrastructure. Respect executor and "
+                     "checkpoint compatibility; the engine owns safe resource replacement "
+                     "and must confirm old allocation release before replacement submission.")
     if mode in {"per_run", "per_stage"}:
         parts.append("Repair on the same healthy retained allocation; the engine owns "
                      "resource acquisition and release. Replace only when unavailable or unsuitable.")

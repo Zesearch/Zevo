@@ -565,11 +565,16 @@ __PHASE__:<ticket_id>:releasing_resource@<unix-time>
 Post `Starting:` and `Done:` provenance as required by the shared contract. For
 cloud, add the pre-create cost message. Print nothing after the final JSON.
 
-For Slurm `per_run`, the current shared execution route requires a single-node
-resource plan so Data and Inference can execute on the same GPU set as Train.
-Use `per_stage` for multi-node training. Resource planning happens during
-Infrastructure; the backend acquires the allocation with the first GPU
-workload rather than spending allocation time on initial CPU-only planning.
+Slurm allocation lifetime and topology are independent: `per_run` supports
+single-node and multi-node resource plans. Infrastructure publishes the total
+GPU count and equal per-node count. The backend acquires that envelope with the
+first workload. Each stage must render its own `slurm_job` topology, not copy
+the allocation's total into a single-node launcher. Train can span the nodes;
+current Data, Inference, Evaluation and Registry executors use one node of the
+retained envelope. Do not claim distributed inference support from a multi-node
+allocation alone. All nodes must share durable artifact paths and compatible
+runtime/container access. The backend serializes workloads and verifies cleanup
+across the allocation before reusing it.
 
 
 ## Whole-run allocation duration

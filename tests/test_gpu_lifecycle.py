@@ -97,11 +97,16 @@ def test_release_boundary(mode, state, expected):
     ('per_run', 'infer-1', False, 'UNKNOWN'),
     ('per_submission', 'train-1', False, False),
     ('per_submission', 'train-1', False, 'RUNNING'),
+    ('per_submission', 'train-1', False, 'PENDING'),
+    ('per_submission', 'train-1', False, 'CONFIGURING'),
+    ('per_submission', 'train-1', False, 'SUSPENDED'),
+    ('per_submission', 'train-1', False, 'UNKNOWN'),
     ('per_submission', 'train-1', False, 'COMPLETING'), ('per_run', 'infer-1', False, False),
 ])
 @pytest.mark.parametrize("reservation", ["", "reserved"])
 @pytest.mark.parametrize("retirement_failure", [False, True])
-async def test_repair_and_cross_stage_allocation_reuse(tmp_path, monkeypatch, mode, next_ticket, reuses, live, retirement_failure, reservation):
+@pytest.mark.parametrize("nodes", [1, 2])
+async def test_repair_and_cross_stage_allocation_reuse(tmp_path, monkeypatch, mode, next_ticket, reuses, live, retirement_failure, reservation, nodes):
     from zevo.engine.run import remote_jobs
     engine = create_async_engine('sqlite+aiosqlite:///:memory:')
     async with engine.begin() as conn:
@@ -123,8 +128,10 @@ async def test_repair_and_cross_stage_allocation_reuse(tmp_path, monkeypatch, mo
         return dict(ok=True, stdout='456\n' if 'sbatch --parsable' in command else '123\n')
     monkeypatch.setattr(remote_jobs, '_ssh', ssh)
     script = tmp_path / 'train.sbatch'
-    script.write_text('#!/bin/bash\n#SBATCH --gpus=8\nexit 0\n')
-    contract = SimpleNamespace(num_gpus=8, nodes=1, script_path=str(script),
+    # A subsequent per-stage workload can request a smaller, single-node shape.
+    next_gpus, next_nodes = (4, 1) if mode == 'per_stage' and next_ticket != 'train-1' else (8, nodes)
+    script.write_text(f'#!/bin/bash\n#SBATCH --nodes={next_nodes}\n#SBATCH --gpus={next_gpus}\nexit 0\n')
+    contract = SimpleNamespace(num_gpus=next_gpus, nodes=next_nodes, script_path=str(script),
         remote_script_path='/remote/train.sh', remote_work_dir='/remote',
         stdout_path='/remote/out', stderr_path='/remote/err')
     async with Session() as session:
@@ -132,7 +139,7 @@ async def test_repair_and_cross_stage_allocation_reuse(tmp_path, monkeypatch, mo
         ticket = Ticket(id=next_ticket, run_id=run.id, agent_id='train')
         owner = InfraInstance(id='owner', run_id=run.id, ticket_id='train-1',
             instance_id='123', provider='cluster', gpu_count=8,
-            meta=dict(controller_directory='/controller', scheduler_state='FAILED', nodes=1,
+            meta=dict(controller_directory='/controller', scheduler_state='FAILED', nodes=nodes,
                 controller_script_snapshot=f'#SBATCH --reservation={reservation}' if reservation else ''))
         session.add_all([run, ticket, owner])
         await session.commit()
@@ -173,9 +180,22 @@ async def test_repair_and_cross_stage_allocation_reuse(tmp_path, monkeypatch, mo
             assert owner.released_at is None
             assert not any('sbatch --parsable' in c for c in commands)
         elif mode == 'per_submission' and live:
-            with pytest.raises(ValueError, match='still active or terminating'):
-                await submit_workload(session, **kwargs)
+            if live == 'UNKNOWN':
+                with pytest.raises(ValueError, match='cannot verify the previous submission'):
+                    await submit_workload(session, **kwargs)
+            else:
+                job, meta = await submit_workload(session, **kwargs)
+                assert job == '' and meta['scheduler_state'] == 'WAITING_RESOURCES'
+            assert owner.released_at is None
+            assert not publication['attempted']
             assert not any('sbatch --parsable' in c for c in commands)
+            if live != 'UNKNOWN':
+                # A later scheduler check confirms termination, then publishes
+                # exactly one new allocation instead of reusing the old JOBID.
+                live = False
+                await assert_submission(session, kwargs, False, commands, tmp_path, mode)
+                assert owner.released_at is not None
+                assert sum('sbatch --parsable' in c for c in commands) == 1
         else:
             if live == "continuation":
                 job, meta = await submit_workload(session, **kwargs)
@@ -194,6 +214,10 @@ async def test_repair_and_cross_stage_allocation_reuse(tmp_path, monkeypatch, mo
 
 async def assert_submission(session, kwargs, reuses, commands, tmp_path, mode):
     job, meta = await submit_workload(session, **kwargs)
+    if mode != 'per_run':
+        contract = kwargs['contract']
+        assert meta['allocation_resources'] == dict(num_gpus=contract.num_gpus,
+            nodes=contract.nodes, gpus_per_node=contract.num_gpus // contract.nodes)
     if mode == 'per_submission':
         assert meta['controller_directory'] == '/remote/.zevo-allocations/h2'
         assert (tmp_path / 'allocation-controller.sbatch').read_text().rstrip().endswith('1800 1')
