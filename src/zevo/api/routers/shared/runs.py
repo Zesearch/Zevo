@@ -877,6 +877,9 @@ async def _queue_wait_state_for_runs(
         InfraInstance.meta["stage_started_at"].as_string().label("stage_start"),
         InfraInstance.meta["scheduler_event_exit_at"].as_string().label("stage_exit"),
         InfraInstance.meta["scheduler_state"].as_string().label("scheduler_state"),
+        InfraInstance.meta["workload_terminal_observed_at"].as_string().label("terminal_observed"),
+        InfraInstance.meta["monitor_last_at"].as_string().label("monitor_last"),
+        InfraInstance.meta["gpu_allocation_mode"].as_string().label("allocation_mode"),
     ).where(InfraInstance.run_id.in_(ids), InfraInstance.provider == "cluster"))).all()
     grouped = defaultdict(list)
     for row in rows:

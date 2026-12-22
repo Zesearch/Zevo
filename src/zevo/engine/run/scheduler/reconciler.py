@@ -1137,6 +1137,14 @@ async def _reconcile_slurm_stage_jobs(
         elif state == "PENDING":
             row.status = "provisioning"
 
+        if terminal:
+            # Keep the first terminal observation independently of allocation
+            # release. EXITED events may be lost; retained allocations can live
+            # much longer than the workload, and later telemetry polls must not
+            # move its end time forward.
+            if not _meta_datetime(meta.get("workload_terminal_observed_at")):
+                meta["workload_terminal_observed_at"] = now.isoformat()
+
         if terminal and committed:
             await _drain_terminal_telemetry(session, row=row, run=run, ticket=ticket, meta=meta)
             meta.pop("scheduler_event_exit_pending", None)

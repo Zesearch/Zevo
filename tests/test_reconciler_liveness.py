@@ -456,6 +456,7 @@ async def test_slurm_watcher_wakes_deferred_ticket_only_at_terminal(
     assert ticket.status == "queued"
     assert job.status == "released"
     assert job.ready_at == job.created_at
+    assert job.meta["workload_terminal_observed_at"]
     wakeups = (await session.execute(
         select(AgentWakeupRequest).where(
             AgentWakeupRequest.ticket_id == ticket.id,
@@ -964,6 +965,7 @@ async def test_workload_failure_and_allocation_loss_are_distinct(session, monkey
     assert ticket.status == 'queued'
     assert (job.released_at is None) is retained
     assert job.meta['scheduler_state'] == 'FAILED'
+    assert job.meta['workload_terminal_observed_at']
 
 
 @pytest.mark.asyncio
