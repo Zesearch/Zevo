@@ -344,6 +344,39 @@ def test_incomplete_qos_snapshot_fails_closed_to_static_planning() -> None:
         parse_slurm_capacity(raw, qos="research")
 
 
+@pytest.mark.parametrize("stage", ["data", "train", "inference", "evaluation", "registry"])
+def test_per_run_multinode_plan_keeps_stage_and_allocation_separate(tmp_path, monkeypatch, stage):
+    info = _cluster_info(plan_gpus=8, plan_nodes=2, constraints=_beta_constraints())
+    path = tmp_path / "device_info.json"
+    path.write_text(info.model_dump_json())
+    run = SimpleNamespace(gpu_provider="cluster", gpu_allocation_mode="per_run",
+                          num_gpus=0, max_queue_wait_hours=24)
+    ticket = SimpleNamespace(id="stage-1", run_id="run-1", status="queued", lane="optimization",
+                             payload={"base_model": "org/32B"})
+    existing = None
+    async def latest(*args):
+        return existing
+    async def probe(*args):
+        return SlurmCapacitySnapshot((4, 4), 8)
+    monkeypatch.setattr(runner, "_latest_slurm_resource_request", latest)
+    monkeypatch.setattr(runner, "probe_slurm_capacity", probe)
+    monkeypatch.setattr(runner, "_validation_sets", lambda run: [])
+    async def build():
+        return await runner._slurm_stage_job_contract(run=run, ticket=ticket,
+            work_dir=str(tmp_path), filename="work.sbatch", device_info_path=str(path),
+            session=None, stage=stage)
+    contract = asyncio.run(build())
+    assert (contract.num_gpus, contract.nodes) == ((8, 2) if stage == "train" else (4, 1))
+    # A refreshed Infrastructure plan never changes a collect contract.
+    existing = SimpleNamespace(id="registered", gpu_count=4, instance_id="123", meta={
+        "nodes": 1, "scheduler_state": "RUNNING", "status_path": contract.status_path,
+        "remote_script": contract.remote_script_path, "remote_workdir": contract.remote_work_dir,
+    })
+    collected = asyncio.run(build())
+    assert collected.phase == "collect"
+    assert (collected.num_gpus, collected.nodes) == (4, 1)
+
+
 def test_stage_contract_probes_only_before_new_submission(tmp_path, monkeypatch) -> None:
     info = _cluster_info(plan_gpus=4, constraints=_partial_node_constraints())
     path = tmp_path / "device_info.json"

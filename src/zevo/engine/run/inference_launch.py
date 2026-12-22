@@ -122,7 +122,7 @@ def effective_snapshot(source, controller_body, workload_launch="legacy_bash"):
     A workload's SBATCH container directives are inert when an existing
     controller executes it with bash. Do not activate those directives on replay.
     """
-    if workload_launch == "host_srun_v1":
+    if workload_launch in {"host_srun_v1", "host_srun_v2"}:
         # New host controllers execute these directives on the workload step.
         return source
     pattern = r"^#SBATCH\s+--container-[\w-]+(?:=|\s|$)"

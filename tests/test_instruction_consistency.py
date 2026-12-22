@@ -24,6 +24,10 @@ def test_pipeline_method_selection_has_one_owner_and_guides_are_accessible():
 def test_only_applicable_gpu_lifetime_is_injected(mode, expected, absent):
     text = _activation_block(AgentTaskInput(ticket_id='t', activation_contract={'gpu_allocation_mode': mode}))
     assert expected in text and absent not in text
+    assert 'capacity is not a permanent GPU limit' in text
+    assert 'task needs and experimental evidence' in text
+    assert 'user and provider limits' in text
+    assert 'confirm old allocation release' in text
 
 
 @pytest.mark.parametrize('plane', ['local', 'remote'])

@@ -1022,21 +1022,13 @@ async def _slurm_stage_job_contract(
         return contract_for(info=info, ticket=ticket, work_dir=work_dir, stage=stage,
             previous=job_row, retry=repair_submission, restart_instruction_id=restart_instruction_id)
     per_run_allocation = cluster and (getattr(run, "gpu_allocation_mode", None) or "per_stage") == "per_run"
-    if per_run_allocation and requested_gpus and selection.nodes != 1:
-        raise ValueError("per_run requires a single-node allocation; use per_stage for multi-node training")
-    if per_run_allocation and not requested_gpus:
-        from dataclasses import replace
-        if info.resource_plan.nodes != 1:
-            raise ValueError("per_run currently requires a single-node allocation so Data and Inference can reuse it; use per_stage for multi-node training")
-        if maximum_gpus and info.resource_plan.num_gpus > maximum_gpus:
-            raise ValueError("run allocation exceeds the Run GPU maximum")
-        if stage == "inference" and configured_tp > info.resource_plan.num_gpus:
-            raise ValueError("resolved inference tensor parallel size exceeds the retained allocation")
-        selection = replace(
-            selection, num_gpus=int(info.resource_plan.num_gpus),
-            nodes=int(info.resource_plan.nodes),
-            gpus_per_node=int(info.resource_plan.num_gpus) // int(info.resource_plan.nodes),
-            source="run allocation", rationale="reuse the train-sized run resource plan",
+    if per_run_allocation:
+        from zevo.engine.run.allocation_resources import retained_workload_selection
+        selection = retained_workload_selection(
+            selection, info, stage=stage, maximum_gpus=maximum_gpus,
+            requested_gpus=requested_gpus, registered=not replan,
+            inference_gpus_per_replica=configured_tp,
+            train_world_size_pin=int(((ticket.payload or {}).get("configuration_pins") or {}).get("world_size") or 0),
         )
     status_path = (
         str(PurePosixPath(info.cluster.workdir) / ticket.id / f"attempt-{prior_attempt + 1 if repair_submission else prior_attempt}" / SLURM_STATUS_FILENAME)

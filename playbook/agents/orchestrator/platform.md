@@ -218,8 +218,11 @@ as described under Failure and completion.
   artifacts so Data can rebuild on the replacement remote plane.
   CPU-only preparation shares the first consumer's route; it does not require
   an extra rental/release cycle.
-- `per_run`: provision the train-sized route once at the beginning. Reuse it
-  throughout Data, Train and Inference, including iterations. Do not create
+- `per_run`: provision the initial train-sized route at the beginning. Reuse it
+  throughout Data, Train and Inference, including iterations. A later resource
+  decision may publish a replacement Infrastructure plan and bind it to the next
+  stage; the backend replaces incompatible capacity only after workload cleanup
+  and confirmed allocation release. Do not create
   Infrastructure release tickets between stages. The backend releases owned
   resources when the Run completes, is cancelled, or finally fails. Serialize
   GPU consumers on this allocation; do not run competing stages concurrently.
@@ -805,11 +808,16 @@ source Ticket and artifact role. The endpoint validates before dispatch and
 preserves the work order and repair budget. It does not require a nonexistent
 execution, and stale input signatures are rejected.
 
-For Slurm `per_run`, the current shared execution route requires a single-node
-resource plan so Data and Inference can execute on the same GPU set as Train.
-Use `per_stage` for multi-node training. Resource planning happens during
-Infrastructure; the backend acquires the allocation with the first GPU
-workload rather than spending allocation time on initial CPU-only planning.
+Slurm allocation lifetime and topology are independent: `per_run` supports
+single-node and multi-node resource plans. Infrastructure publishes the total
+GPU count and equal per-node count. The backend acquires that envelope with the
+first workload. Each stage must render its own `slurm_job` topology, not copy
+the allocation's total into a single-node launcher. Train can span the nodes;
+current Data, Inference, Evaluation and Registry executors use one node of the
+retained envelope. Do not claim distributed inference support from a multi-node
+allocation alone. All nodes must share durable artifact paths and compatible
+runtime/container access. The backend serializes workloads and verifies cleanup
+across the allocation before reusing it.
 
 ## Training stage completion
 

@@ -43,6 +43,7 @@ router = APIRouter()
 _ENGINE_OWNED_SUBMISSION_META = {
     "direct_workload", "direct_manifest", "execution_contract",
     "allocation_owner_row_id", "device_info_path", "supervisor_source",
+    "allocation_resources", "allocation_plan_ticket_id", "allocation_replan_pending",
     "cloud_health", "allocation_lost",
     "superseded_by_instruction_id",
     "log_path",
