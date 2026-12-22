@@ -154,6 +154,19 @@ def touch(setup_id: str = "") -> None:
         return
 
 
+def detail(message: str, *, processed: int = 0, total: int = 0, rows: int = 0) -> None:
+    """Refine the active dataset without resetting the suite's progress."""
+    ident = _CURRENT_SETUP.get()
+    state = _PROGRESS.get(ident)
+    if not state or state.get("status") not in {"waiting", "active"}:
+        return
+    state = {**state, "detail": message, "processed_bytes": max(0, processed),
+             "total_bytes": max(0, total), "processed_rows": max(0, rows),
+             "updated_at": time.time()}
+    _PROGRESS[ident] = state
+    _write(ident, state)
+
+
 @asynccontextmanager
 async def heartbeat(setup_id: str, interval: float = 5.0) -> AsyncIterator[None]:
     """Keep an active setup alive while its worker is still executing.
