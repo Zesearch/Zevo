@@ -76,6 +76,27 @@ async def test_remeasurement_progress_scope_survives_terminal_batch(db, status):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("agent", ["inference", "evaluation"])
+@pytest.mark.parametrize("status", ["running", "paused"])
+@pytest.mark.parametrize("explicit_null", [False, True])
+async def test_progress_handles_unstarted_remeasurement_attempt(db, agent, status, explicit_null):
+    from zevo.engine.run.remeasurement import active_attempt
+    run, ticket, _ = await setup(db, agent)
+    member = {f"{agent}_id": ticket.id, "active_members": ["Benchmark 4"]}
+    if explicit_null:
+        member[f"{agent}_attempt"] = None
+    run.lifecycle = {"token_budget_remeasurements": [{
+        "id": "pending-revision", "status": status, "reuse_tickets": True,
+        "cohort": [member],
+    }]}
+    assert active_attempt(run, ticket.id) == {}
+    progress = _benchmark_progress(run, [ticket], reveal_holdout=False, completion_events=[])
+    assert progress["validation"]["inference_completed"] == 0
+    detail = await get_ticket(ticket.id, Request({"type": "http"}), db)
+    assert not detail.measurement_attempt
+
+
+@pytest.mark.asyncio
 async def test_progress_history_preserves_execution_scope_and_ignores_unstarted_revision(db):
     run, ticket, _ = await setup(db, "inference")
     from zevo.engine.run.remeasurement import progress_attempts

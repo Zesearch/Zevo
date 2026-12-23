@@ -1114,14 +1114,15 @@ function BenchmarkStageProgress({ ticket, events, useCurrentAttempt, active }: {
   if (!count || ticket.agent_id !== "inference") return null;
   const latest = latestBenchmarkEvent(events);
   const names = Array.isArray(latest?.extras?.active_benchmarks)
-    ? latest.extras.active_benchmarks.filter((name): name is string => typeof name === "string") : [];
+    ? latest.extras.active_benchmarks.filter((name): name is string => typeof name === "string" && !!name.trim()) : [];
   const name = names.length ? names.map(shortBenchmarkName).join(" · ")
     : shortBenchmarkName(String(latest?.extras?.benchmark_name || ticket.payload.test_set_name || ""));
   const suite = ticket.lane === "optimization" ? "Validation" : "Final Test";
   const workers = Number(latest?.extras?.parallel_workers || 0);
+  const detail = count.completed >= count.total ? "Completed" : name.trim();
   return <StageProgress completed={count.completed} total={count.total} label={`${suite} inference benchmarks`}>
     <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 font-mono text-xs">
-      <span className="text-slate-200"><span className="text-brass-300">Inference</span> · {count.completed >= count.total ? "Completed" : name}
+      <span className="text-slate-200"><span className="text-brass-300">Inference</span>{detail && <> · {detail}</>}
         {workers > 1 && <span className="ml-2 text-dim">· {workers} replicas</span>}</span>
       <span className="tabular-nums text-brass-300">{suite} {count.completed} / {count.total} <span className="text-dim">inferred</span></span>
     </div>

@@ -165,7 +165,8 @@ def active_attempt(run: Run, ticket_id: str) -> dict:
     for item in batch["cohort"]:
         for key in ("inference", "evaluation"):
             if item.get(f"{key}_id") == ticket_id:
-                return item.get(f"{key}_attempt", {})
+                attempt = item.get(f"{key}_attempt")
+                return attempt if isinstance(attempt, dict) else {}
     return {}
 
 
