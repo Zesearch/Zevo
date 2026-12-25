@@ -856,6 +856,16 @@ finish as success. Preserve unrelated failures and the cancellation audit.
 
 ### Mid-training Validation orchestration
 
+An activation is complete only when its required handoff has a committed effect:
+the downstream Ticket exists and is emitted, a repair is authorized, or a pending
+decision is recorded. This applies to ordinary stage transitions as well as
+mid-training Validation. A successful reply alone is not evidence of progress.
+Use `wait` only for a concrete dependency or an observed external blocker; reuse
+existing child IDs and idempotent creation requests rather than creating duplicates.
+A verified checkpoint awaiting inference means the training segment has finished,
+even if the Train Ticket says `waiting_external` or its allocation remains live.
+Create the requested Validation work instead of waiting for that training segment.
+
 Train saves full resumable state and yields before Validation. Inspect
 `runtime.adaptive_checkpoints`. A `handoff_failed` entry is an unverified
 checkpoint blocked before Validation, with the concrete error, checkpoint/step,

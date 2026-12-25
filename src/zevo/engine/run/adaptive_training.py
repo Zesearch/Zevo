@@ -492,7 +492,7 @@ async def handle_checkpoint_yield(session, run, train, job, meta):
         failures[job.id] = {**failures[job.id], "resolved": True}
         run.lifecycle = {**run.lifecycle, "adaptive_checkpoint_failures": failures}
     train.status = "waiting_external"
-    train.summary = f"Checkpoint {request['step']} saved; waiting for Orchestrator"
+    train.summary = f"Checkpoint {request['step']} saved; training segment finished, awaiting Validation handoff"
     train.error_message = ""
     meta.pop("checkpoint_handoff_error", None)
     meta.update(checkpoint_yield=key, collect_wakeup_queued=True)
@@ -680,6 +680,7 @@ def checkpoint_orchestration_context(run):
         request = stage["request"]
         phase = "decision" if stage.get("metrics_delivered") else stage.get("orchestrator_wake", {}).get("phase", "inference")
         result.append({"request_id": key, "train_ticket_id": request["ticket_id"],
+            "training_state": "yielded_for_validation",
             "step": request["step"], "planned_steps": request["planned_steps"],
             "inference_ticket_id": stage.get("inference_ticket_id", ""),
             "evaluation_ticket_id": stage.get("evaluation_ticket_id", ""),
@@ -728,6 +729,28 @@ async def wake_checkpoint_orchestrator(session, run, key, phase, child=None):
                  and (child is None or stage.get("orchestrator_wake") == token)))]
     last = matching[0] if matching else None
     previous_signature = (last.payload or {}).get("supervisor_input_signature") if last else None
+    # A completed invocation may have returned wait without doing the handoff.
+    # Recover legacy runs from durable state, without replaying fulfilled work.
+    from zevo.engine.run.supervisor_handoff import checkpoint_obligations
+    unfulfilled = (key, phase) in await checkpoint_obligations(session, run)
+    completed_without_effect = bool(last and last.status == "completed" and unfulfilled)
+    if completed_without_effect:
+        from zevo.engine.run.failure_policy import MAX_UNCHANGED_FAILURES
+        from zevo.db import TicketNotice
+        if (sum(row.status == "completed" for row in matching) >= MAX_UNCHANGED_FAILURES
+                or int(supervisor.repair_attempts or 0) >= MAX_REPAIR_ATTEMPTS
+                or supervisor.repair_route == "terminal"):
+            code = "supervisor.handoff_unfulfilled"
+            body = f"Checkpoint {key} still requires {phase}; automatic handoff retries exhausted."
+            if not await session.scalar(select(TicketNotice.id).where(
+                    TicketNotice.ticket_id == supervisor.id, TicketNotice.code == code,
+                    TicketNotice.body == body).limit(1)):
+                session.add(TicketNotice(ticket_id=supervisor.id, code=code, severity="error", body=body))
+            supervisor.status = "failed"
+            supervisor.error_message = body
+            supervisor.repair_route = "terminal"
+            await session.commit()
+            return
     # An enqueue is not success. Retry a failed startup only after a known
     # input correction, bounded by the same repair ceiling. Legacy wakes
     # without an input identity require an explicit operator retry.
@@ -735,7 +758,7 @@ async def wake_checkpoint_orchestrator(session, run, key, phase, child=None):
     # out this code must not enqueue a second decision behind a live one.
     deferred = bool(last and last.status == "deferred"
                     and (last.payload or {}).get("deferred_reason") == "measurement_revision_pending")
-    if last and not deferred and (last.status != "failed" or not previous_signature
+    if last and not deferred and not completed_without_effect and (last.status != "failed" or not previous_signature
             or previous_signature == signature
             or sum(row.status == "failed" for row in matching) >= MAX_REPAIR_ATTEMPTS
             or int(supervisor.repair_attempts or 0) >= MAX_REPAIR_ATTEMPTS):

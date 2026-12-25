@@ -7250,6 +7250,11 @@ async def run_ticket(
                     "declared": "valid predictions aligned to assigned inputs",
                     "reported": str(exc),
                 }
+        if isinstance(output, SupervisorAction) and status in ("succeeded", "degraded"):
+            from zevo.engine.run.supervisor_handoff import outcome_error
+            handoff_error = await outcome_error(session, tk, output)
+            if handoff_error:
+                runtime_contract_mismatches["supervisor_handoff"] = {"reported": handoff_error}
         if runtime_contract_mismatches and status in ("succeeded", "degraded", "deferred"):
             status = "failed"
             details = "; ".join(

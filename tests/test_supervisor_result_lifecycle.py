@@ -25,7 +25,7 @@ async def database(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["wait", "emit_ticket", "mark_done", "mark_failed"])
+@pytest.mark.parametrize("action", ["wait", "emit_ticket", "mark_done", "mark_failed", "unfulfilled_wait"])
 async def test_supervisor_action_settles_without_specialist_status(database, tmp_path, monkeypatch, action):
     supervisor_id = "orchestrate-run-001"
     child_id = "data-run-001"
@@ -45,7 +45,7 @@ async def test_supervisor_action_settles_without_specialist_status(database, tmp
                     run.summary = "Completed decision"
                 await db.commit()
             return DriverRunResult(output=SupervisorAction(
-                ticket_id=supervisor_id, action=action,
+                ticket_id=supervisor_id, action="wait" if action == "unfulfilled_wait" else action,
                 child_ticket_id=child_id if action == "emit_ticket" else "",
                 summary="Coordinator decision",
             ))
@@ -65,11 +65,27 @@ async def test_supervisor_action_settles_without_specialist_status(database, tmp
             "runtime": {"gpu_provider": "instance", "num_gpus": 1, "generation_backend": "vllm"},
         }))
         await db.commit()
+        if action == "unfulfilled_wait":
+            run = await db.get(Run, "run")
+            run.lifecycle = {"adaptive_checkpoints": {"request": {
+                "request": {"ticket_id": "train", "step": 260, "planned_steps": 1040}}}}
+            db.add(Ticket(id="train", run_id="run", agent_id="train", status="waiting_external"))
+            await db.commit()
         wake = AgentWakeupRequest(id="original-wake", agent_id="orchestrator", ticket_id=supervisor_id,
                                   source="assignment", status="running")
         db.add(wake)
         await db.commit()
         ticket = await runner.run_ticket(db, ticket_id=supervisor_id, work_dir_root=str(tmp_path), driver_name="test", wakeup_id=wake.id)
+        if action == "unfulfilled_wait":
+            assert ticket.status == "repairing"
+            assert ticket.repair_attempts == 1
+            assert "Unfulfilled checkpoint handoff" in ticket.error_message
+            result = (await db.scalars(select(HeartbeatResult))).one()
+            assert result.status == "failed"
+            retries = (await db.scalars(select(AgentWakeupRequest).where(
+                AgentWakeupRequest.id != wake.id))).all()
+            assert len(retries) == 1 and retries[0].status == "queued"
+            return
         assert ticket.status == "succeeded", ticket.error_message
         assert ticket.repair_attempts == 0
         result = (await db.scalars(select(HeartbeatResult))).one()
