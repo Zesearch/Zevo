@@ -93,7 +93,7 @@ async def test_failed_start_is_visible_and_only_corrected_input_can_retry(db, ph
     second = (await wakes(db))[-1]
     assert second.id != first.id and second.status == 'queued'
     assert second.payload['supervisor_input_signature'] != first.payload['supervisor_input_signature']
-    for state in ['queued', 'running', 'completed']:
+    for state in ['queued', 'running']:
         second.status = state
         await db.commit()
         await wake_checkpoint_orchestrator(db, run, 'new', phase)
@@ -161,6 +161,98 @@ async def test_legacy_decision_without_new_phase_token_is_not_duplicated(db, sta
     await db.commit()
     await wake_checkpoint_orchestrator(db, run, 'new', 'decision')
     assert len(await wakes(db)) == 1
+
+
+@pytest.mark.asyncio
+async def test_completed_notification_without_child_recovers_once_and_is_bounded(db):
+    run = await db.get(Run, 'r')
+    for attempt in range(3):
+        await wake_checkpoint_orchestrator(db, run, 'new', 'inference')
+        rows = await wakes(db)
+        assert len(rows) == attempt + 1
+        await wake_checkpoint_orchestrator(db, run, 'new', 'inference')
+        assert len(await wakes(db)) == attempt + 1
+        rows[-1].status = 'completed'
+        await db.commit()
+        db.expire_all()  # Recovery must not depend on the prior process's state.
+        run = await db.get(Run, 'r')
+    await wake_checkpoint_orchestrator(db, run, 'new', 'inference')
+    await wake_checkpoint_orchestrator(db, run, 'new', 'inference')
+    assert len(await wakes(db)) == 3
+    orch = await db.get(Ticket, 'orch')
+    assert orch.status == 'failed' and orch.repair_route == 'terminal'
+    assert len((await db.scalars(select(TicketNotice).where(
+        TicketNotice.code == 'supervisor.handoff_unfulfilled'))).all()) == 1
+
+
+@pytest.mark.asyncio
+async def test_existing_child_prevents_repeated_completed_handoff(db):
+    run = await db.get(Run, 'r')
+    await wake_checkpoint_orchestrator(db, run, 'new', 'inference')
+    (await wakes(db))[0].status = 'completed'
+    db.add(Ticket(id='infer', run_id='r', agent_id='inference', status='queued'))
+    stage = {**run.lifecycle['adaptive_checkpoints']['new'], 'inference_ticket_id': 'infer'}
+    run.lifecycle = {**run.lifecycle, 'adaptive_checkpoints': {'new': stage}}
+    await db.commit()
+    await wake_checkpoint_orchestrator(db, run, 'new', 'inference')
+    assert len(await wakes(db)) == 1
+
+
+@pytest.mark.asyncio
+async def test_result_requires_real_handoff_and_allows_real_dependency(db):
+    from zevo.contracts.orchestrator import SupervisorAction
+    from zevo.engine.run.supervisor_handoff import outcome_error
+    run, orch = await db.get(Run, 'r'), await db.get(Ticket, 'orch')
+    wait = SupervisorAction(ticket_id='orch', action='wait', summary='Training is still running')
+    assert 'Unfulfilled checkpoint handoff' in await outcome_error(db, orch, wait)
+    emit = wait.model_copy(update={'action': 'emit_ticket', 'child_ticket_id': 'missing'})
+    assert 'existing optimization child' in await outcome_error(db, orch, emit)
+    db.add(Ticket(id='infer', run_id='r', agent_id='inference', status='running'))
+    stage = {**run.lifecycle['adaptive_checkpoints']['new'], 'inference_ticket_id': 'infer'}
+    run.lifecycle = {**run.lifecycle, 'adaptive_checkpoints': {'new': stage}}
+    await db.commit()
+    assert await outcome_error(db, orch, wait) == ''
+    (await db.get(Ticket, 'infer')).status = 'succeeded'
+    await db.commit()
+    assert 'evaluation' in await outcome_error(db, orch, wait)
+    db.add(Ticket(id='eval', run_id='r', agent_id='evaluation', status='succeeded'))
+    stage = {**stage, 'evaluation_ticket_id': 'eval', 'metrics_delivered': True}
+    run.lifecycle = {**run.lifecycle, 'adaptive_checkpoints': {'new': stage}}
+    await db.commit()
+    assert 'decision' in await outcome_error(db, orch, wait)
+    run.lifecycle = {**run.lifecycle, 'adaptive_training_requests': {'new': {'status': 'decided'}}}
+    await db.commit()
+    assert await outcome_error(db, orch, wait) == ''
+
+
+@pytest.mark.asyncio
+async def test_measurement_gate_allows_wait_despite_pending_checkpoint(db):
+    from zevo.contracts.orchestrator import SupervisorAction
+    from zevo.engine.run.supervisor_handoff import outcome_error
+    run, orch = await db.get(Run, 'r'), await db.get(Ticket, 'orch')
+    run.lifecycle = {**run.lifecycle, 'token_budget_remeasurements': [{'lane': 'optimization', 'status': 'running'}]}
+    await db.commit()
+    assert await outcome_error(db, orch, SupervisorAction(ticket_id='orch', action='wait', summary='Wait for revision')) == ''
+
+
+@pytest.mark.asyncio
+async def test_ordinary_child_handoff_requires_emit_and_terminal_actions_require_commit(db):
+    from zevo.contracts.orchestrator import SupervisorAction
+    from zevo.engine.run.supervisor_handoff import outcome_error, WAIT_CODE
+    run, orch = await db.get(Run, 'r'), await db.get(Ticket, 'orch')
+    run.lifecycle = {}
+    db.add(Ticket(id='data', run_id='r', agent_id='data', status='queued'))
+    db.add(TicketNotice(ticket_id='data', code=WAIT_CODE, severity='info', body='Pending supervisor'))
+    await db.commit()
+    wait = SupervisorAction(ticket_id='orch', action='wait', summary='Waiting')
+    assert 'emit that child' in await outcome_error(db, orch, wait)
+    emit = SupervisorAction(ticket_id='orch', action='emit_ticket', child_ticket_id='data')
+    assert await outcome_error(db, orch, emit) == ''
+    for action in ['mark_done', 'mark_failed']:
+        assert 'committed' in await outcome_error(db, orch, SupervisorAction(ticket_id='orch', action=action))
+    run.status = 'success'
+    await db.commit()
+    assert await outcome_error(db, orch, SupervisorAction(ticket_id='orch', action='mark_done')) == ''
 
 
 @pytest.mark.asyncio
