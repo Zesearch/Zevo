@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 from zevo.contracts.configuration import InferenceRunConfig, load_inference_config, inference_execution_contract
 from zevo.contracts.inference import GenerationDiagnostics
 from zevo.contracts.length_calibration import prediction_outputs, repetition_evidence
+from zevo.db.lifecycle_writes import LifecycleConflict
 from zevo.db.models import Run, ScoreEvent, Ticket, TicketNotice, WorkProduct, HeartbeatRun
 
 KEY = "token_budget_remeasurements"
@@ -338,54 +339,58 @@ def _primary_member(run: Run, ticket: Ticket) -> str:
     return name if name in names else (names[0] if names else "")
 
 
-async def _evidence(session: AsyncSession, run: Run, ticket: Ticket) -> dict[str, dict]:
-    suite = _suite(run, ticket.lane)
-    primary = _primary_member(run, ticket)
-    evidence = {}
-    for product in await _products(session, ticket.id, "generation_diagnostics", run):
-        name = str((product.meta or {}).get("suite_member_name") or primary)
-        if name not in evidence:
-            diagnostics = GenerationDiagnostics.model_validate_json(Path(product.path).read_text(encoding="utf-8"))
-            evidence[name] = question_truncation(diagnostics)
-            records = [r.model_dump() for r in diagnostics.records]
-            predictions = await _products(session, ticket.id, "predictions", run)
-            configs = await _products(session, ticket.id, "inference_config", run)
-            pred = next((p for p in predictions if (p.meta or {}).get("suite_member_name", primary) == name), None)
-            cfg = next((p for p in configs if (p.meta or {}).get("suite_member_name", primary) == name), None)
-            if cfg:
-                evidence[name]["truncation_target"] = calibration_policy(cfg.path)["max_truncation_percent"] / 100
-            if pred and cfg:
-                try:
-                    config = load_inference_config(cfg.path)
-                    column = config.implementation_config.get("raw_output_column", "complete_prediction")
-                    outputs = prediction_outputs(pred.path, records, column)
-                    evidence[name]["repetition"] = repetition_evidence(records, outputs)
-                    evidence[name]["max_new_tokens"] = config.measurement.max_new_tokens
-                    repeated = evidence[name]["repetition"].get("repetitive_row_indices", [])
-                    sample_indices = list(dict.fromkeys([*repeated, *outputs]))[:1]
-                    if not sample_indices:
-                        with open(pred.path, newline="", encoding="utf-8") as handle:
-                            for index, row in enumerate(csv.DictReader(handle)):
-                                if index not in sample_indices:
-                                    outputs[index] = row[column]
-                                    sample_indices.append(index)
-                                if sample_indices:
-                                    break
-                    evidence[name]["examples"] = [
-                        {"row_index": index, "text": outputs[index]}
-                        for index in sample_indices if index in outputs
-                    ]
-                    from hashlib import sha256
-                    digest = sha256()
-                    with open(pred.path, "rb") as handle:
-                        for chunk in iter(lambda: handle.read(1 << 20), b""):
-                            digest.update(chunk)
-                    evidence[name]["predictions_sha256"] = digest.hexdigest()
-                    product.meta = {**(product.meta or {}), "truncation_analysis": evidence[name]}
-                except (OSError, ValueError, KeyError, TypeError):
-                    pass  # Missing/malformed raw outputs never justify an exemption.
+def _generation_evidence(diagnostics_path: str, prediction_path: str | None,
+                         config_path: str | None) -> dict:
+    """Read immutable generation artifacts without occupying the event loop."""
+    diagnostics = GenerationDiagnostics.model_validate_json(Path(diagnostics_path).read_text(encoding="utf-8"))
+    evidence = question_truncation(diagnostics)
+    records = [r.model_dump() for r in diagnostics.records]
+    if config_path:
+        evidence["truncation_target"] = calibration_policy(config_path)["max_truncation_percent"] / 100
+    if prediction_path and config_path:
+        try:
+            config = load_inference_config(config_path)
+            column = config.implementation_config.get("raw_output_column", "complete_prediction")
+            outputs = prediction_outputs(prediction_path, records, column)
+            evidence["repetition"] = repetition_evidence(records, outputs)
+            evidence["max_new_tokens"] = config.measurement.max_new_tokens
+            repeated = evidence["repetition"].get("repetitive_row_indices", [])
+            sample_indices = list(dict.fromkeys([*repeated, *outputs]))[:1]
+            if not sample_indices:
+                with open(prediction_path, newline="", encoding="utf-8") as handle:
+                    for index, row in enumerate(csv.DictReader(handle)):
+                        outputs[index] = row[column]
+                        sample_indices.append(index)
+                        break
+            evidence["examples"] = [{"row_index": index, "text": outputs[index]}
+                                    for index in sample_indices if index in outputs]
+            from hashlib import sha256
+            digest = sha256()
+            with open(prediction_path, "rb") as handle:
+                for chunk in iter(lambda: handle.read(1 << 20), b""):
+                    digest.update(chunk)
+            evidence["predictions_sha256"] = digest.hexdigest()
+        except (OSError, ValueError, KeyError, TypeError):
+            pass  # Missing/malformed raw outputs never justify an exemption.
     return evidence
 
+
+async def _evidence(session: AsyncSession, run: Run, ticket: Ticket) -> dict[str, dict]:
+    primary = _primary_member(run, ticket)
+    evidence = {}
+    diagnostics = await _products(session, ticket.id, "generation_diagnostics", run)
+    predictions = await _products(session, ticket.id, "predictions", run)
+    configs = await _products(session, ticket.id, "inference_config", run)
+    for product in diagnostics:
+        name = str((product.meta or {}).get("suite_member_name") or primary)
+        if name not in evidence:
+            pred = next((p for p in predictions if (p.meta or {}).get("suite_member_name", primary) == name), None)
+            cfg = next((p for p in configs if (p.meta or {}).get("suite_member_name", primary) == name), None)
+            evidence[name] = await asyncio.to_thread(_generation_evidence, product.path,
+                                                     pred.path if pred else None, cfg.path if cfg else None)
+            if "predictions_sha256" in evidence[name]:
+                product.meta = {**(product.meta or {}), "truncation_analysis": evidence[name]}
+    return evidence
 
 async def _locked_run(session: AsyncSession, run_id: str) -> Run | None:
     return (await session.execute(select(Run).where(Run.id == run_id)
@@ -776,13 +781,23 @@ async def _publish(session: AsyncSession, run: Run, batch: Batch) -> None:
     suite = _suite(run, batch["lane"])
     split = "test" if batch["lane"] == "held_out_test" else "validation"
     old_events = []
-    batch["previous_history"] = deepcopy(run.history or [])
+    # Do expensive file verification before taking any publication row lock.
+    # The advancement advisory lock still serializes this revision's workers.
+    suite = deepcopy(suite)
+    contract = deepcopy((run.holdout or {}).get("evaluation_contract"))
+    version = batch.get("storage_version", 0)
+    await session.commit()
     prepared = []
+    ticket_versions = {}
     for item in batch["cohort"]:
         if item.get("retained_only"):
             continue
         inference = await session.get(Ticket, item["inference_id"])
         evaluation = await session.get(Ticket, item["evaluation_id"])
+        for ticket in (inference, evaluation):
+            if ticket is None or ticket.status not in SUCCESS:
+                raise StaleMeasurementBatch("publication ticket is no longer successful")
+            ticket_versions[ticket.id] = ticket.updated_at
         retained = retained_scores(item)
         components = await _scores(session, evaluation, [m for m in suite if m["name"] not in retained], run)
         for name, component in components.items():
@@ -796,7 +811,33 @@ async def _publish(session: AsyncSession, run: Run, batch: Batch) -> None:
             component["prediction_work_product_id"] = product.id
         components.update({name: deepcopy(value["score"]) for name, value in retained.items()})
         prepared.append((item, inference, evaluation, retained, components))
-    # Validate the entire cohort before changing any live scores or artifacts.
+    # A single snapshot covers the shared suite, not one snapshot per member
+    # per checkpoint. End the read transaction before hashing large files, and
+    # keep the event loop available for other deliveries while hashing.
+    await session.commit()
+    from zevo.engine.method.evaluation_identity import snapshot_test_contract
+    current_contract = (await asyncio.to_thread(snapshot_test_contract, suite)
+                        if split == "test" and contract else None)
+    run = await _locked_run(session, run.id)
+    if run is None:
+        raise StaleMeasurementBatch("Run removed during publication verification")
+    current = next((b for b in (run.lifecycle or {}).get(KEY, [])
+                    if b["id"] == batch["id"]), None)
+    if (run.status not in {"planning", "running"} or run.cancel_requested_at is not None
+            or not current or current.get("status") != "running"
+            or current.get("storage_version", 0) != version
+            or _suite(run, batch["lane"]) != suite
+            or (run.holdout or {}).get("evaluation_contract") != contract):
+        raise StaleMeasurementBatch("publication inputs changed during verification")
+    if ticket_versions:
+        tickets = (await session.scalars(select(Ticket).where(
+            Ticket.id.in_(ticket_versions)).order_by(Ticket.id).with_for_update()
+            .execution_options(populate_existing=True))).all()
+        if (len(tickets) != len(ticket_versions) or any(
+                t.status not in SUCCESS or t.updated_at != ticket_versions[t.id] for t in tickets)):
+            raise StaleMeasurementBatch("publication ticket changed during verification")
+    batch["previous_history"] = deepcopy(run.history or [])
+    # Only the final score replacement is atomic; no whole-suite hashing here.
     for item, inference, evaluation, retained, components in prepared:
         source = "baseline" if (inference.payload or {}).get("model_source") == "base_model" else "trained"
         # Archive superseded points outside the live ScoreEvent series. Every
@@ -827,7 +868,8 @@ async def _publish(session: AsyncSession, run: Run, batch: Batch) -> None:
         else:
             for name, component in components.items():
                 await _record_holdout_score(session, run, evaluation, component["score"], member_name=name,
-                                            retained_component=component if name in retained else None, commit=False)
+                                            retained_component=component if name in retained else None, commit=False,
+                                            verified_test_contract=(contract, current_contract))
         current_events = (await session.scalars(select(ScoreEvent).where(
             ScoreEvent.run_id == run.id, ScoreEvent.split == split,
             ScoreEvent.iteration == inference.iteration, ScoreEvent.source == source,
@@ -892,6 +934,7 @@ async def _advance_locked(session: AsyncSession, run_id: str, *, lane: str) -> N
             if completed["lane"] == lane and completed.get("handoff_pending"):
                 await _handoff(session, run, deepcopy(completed))
         return
+    await session.commit()  # Release the Run lock before diagnostics/file reads.
     try:
         for item in batch["cohort"]:
             if item.get("retained_only"):
@@ -1014,7 +1057,7 @@ async def _advance_locked(session: AsyncSession, run_id: str, *, lane: str) -> N
                 raise ValueError(f"cohort evaluation failed: {evaluation.id}; previous scores retained")
         await _publish(session, run, batch)
         await _handoff(session, run, batch)
-    except StaleMeasurementBatch:
+    except (StaleMeasurementBatch, LifecycleConflict):
         await session.rollback()
         return  # The periodic reconciler retries from the committed revision.
     except (ValueError, OSError) as exc:

@@ -146,6 +146,12 @@ every input value from `artifact_binding_schema`.
 complete work order after the API stamps Run-owned facts; never copy those
 API-owned fields back into the request.
 
+If ticket creation returns HTTP 503 with `error="run_busy"`, the engine is
+briefly updating that Run and this request created no child. Honor `Retry-After`
+and retry the identical request, up to three times. Do not change the experiment,
+create a replacement child, or authorize a training repair because of this
+transient control-plane response. If it persists, report the temporary blocker.
+
 For every child creation, capture the complete POST response and pipe it to the
 exact `ticket_creation_response_id_command`. That command validates
 `ticket_record_schema` and prints the required response `id`.

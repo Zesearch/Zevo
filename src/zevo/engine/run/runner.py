@@ -8617,6 +8617,7 @@ async def _record_holdout_score(
     session: AsyncSession, run: Run, ticket: Ticket, score: float,
     *, member_name: str = "", commit: bool = True,
     retained_component: dict[str, Any] | None = None,
+    verified_test_contract: tuple[dict | None, dict | None] | None = None,
 ) -> None:
     """File one Test member, then publish the suite average once complete.
 
@@ -8658,7 +8659,12 @@ async def _record_holdout_score(
     contract = holdout.get("evaluation_contract")
     # Bind comparison evidence to the exact frozen population and the realized
     # Inference configuration. Old runs/missing evidence stay incomparable.
-    current_contract = snapshot_test_contract(suite) if contract else None
+    if verified_test_contract is None:
+        current_contract = snapshot_test_contract(suite) if contract else None
+    else:
+        expected, current_contract = verified_test_contract
+        if contract != expected:
+            raise ValueError("Test contract changed after publication verification")
     if current_contract != contract:
         current_contract = None
     from zevo.engine.run.remeasurement import evaluation_prediction

@@ -1680,3 +1680,85 @@ def test_rejected_trial_matches_verified_primary_member_rebinding(tmp_path, monk
     changed_path.write_text(config.model_dump_json())
     batch['configs']['aime'] = str(changed_path)
     assert not rm.matching_rejected_trial(run, batch, current, 'aime')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['unrelated', 'suite', 'paused', 'evaluation'])
+async def test_publication_hashes_once_without_transaction_and_rechecks_state(scenario, monkeypatch, change):
+    import asyncio
+    import threading
+    from zevo.engine.method import evaluation_identity
+    session, run, originals, root = scenario
+    contract = {'version': 1, 'members': []}
+    holdout = deepcopy(run.holdout)
+    holdout['test_sets'] = holdout.pop('validation_sets')
+    holdout['evaluation_contract'] = contract
+    run.holdout = holdout
+    for ticket in originals:
+        ticket.lane = 'held_out_test'
+        ticket.payload = {**ticket.payload, 'test_set_name': 'math'}
+    await session.commit()
+    publish = rm._publish
+    async def noop(*args, **kwargs):
+        pass
+    monkeypatch.setattr(rm, '_publish', noop)
+    monkeypatch.setattr(rm, '_handoff', noop)
+    await rm.intercept_completion(session, originals[-1])
+    cohort = deepcopy(rm.pending(run)['cohort'])
+    for index, item in enumerate(cohort):
+        inference = await session.get(Ticket, item['inference_id'])
+        await finish_inference(session, inference, root)
+        await rm.advance(session, run.id)
+        evaluation = await session.get(Ticket, rm.pending(run)['cohort'][index]['evaluation_id'])
+        await finish_evaluation(session, evaluation, root)
+        await rm.advance(session, run.id)
+    batch = deepcopy(rm.pending(run))
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+    loop_thread = threading.get_ident()
+    def snapshot(suite):
+        calls.append(suite)
+        assert threading.get_ident() != loop_thread
+        assert not session.in_transaction()
+        entered.set()
+        assert release.wait(10)
+        return deepcopy(contract)
+    monkeypatch.setattr(evaluation_identity, 'snapshot_test_contract', snapshot)
+    task = asyncio.create_task(publish(session, run, batch))
+    try:
+        for _ in range(200):
+            if entered.is_set():
+                break
+            await asyncio.sleep(.01)
+        assert entered.is_set()
+        # A separate writer can commit while the filesystem check is blocked.
+        factory = async_sessionmaker(session.bind, expire_on_commit=False)
+        async with factory() as other:
+            current = await other.get(Run, run.id)
+            if change == 'suite':
+                body = deepcopy(current.holdout)
+                body['test_sets'][0]['inference_query'] = 'changed'
+                current.holdout = body
+            elif change == 'paused':
+                revision = deepcopy(rm.pending(current))
+                revision['status'] = 'paused'
+                rm._store(current, revision)
+            elif change == 'evaluation':
+                e = await other.get(Ticket, batch['cohort'][0]['evaluation_id'])
+                e.status = 'queued'
+            else:
+                current.lifecycle = {**current.lifecycle, 'checkpoint_link': 'new-child'}
+            await other.commit()
+    finally:
+        release.set()
+    if change == 'unrelated':
+        await task
+        assert rm.batches(run)[0]['status'] == 'published'
+        assert run.lifecycle['checkpoint_link'] == 'new-child'
+        assert len((await session.scalars(select(ScoreEvent).where(ScoreEvent.split == 'test'))).all()) == 3
+    else:
+        with pytest.raises(rm.StaleMeasurementBatch):
+            await task
+        await session.rollback()
+        assert not (await session.scalars(select(ScoreEvent).where(ScoreEvent.split == 'test'))).all()
+    assert len(calls) == 1  # Three checkpoints x two members still share one snapshot.
