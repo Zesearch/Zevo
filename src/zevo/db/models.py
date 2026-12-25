@@ -1318,6 +1318,10 @@ class EnvironmentSshVerification(Base):
 
 
 # ──────────────────────── Ticket delete-safety guard ────────────────────────
+from zevo.db.lifecycle_writes import register as _register_lifecycle_writes
+
+_register_lifecycle_writes(Run)
+
 # Cascade-deletes on Ticket also remove its work products, messages, and events.
 # That's usually right, but a manual `DELETE FROM tickets WHERE id=...`
 # can silently orphan downstream tickets whose ArtifactBinding points at the

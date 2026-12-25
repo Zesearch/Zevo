@@ -318,3 +318,34 @@ async def test_exact_activation_link_survives_a_later_request_queued_before_star
     await db.commit()
     history = await checkpoint_orchestration_history(db, run, train)
     assert history[0]['heartbeat_id'] == '' and history[0]['activation_link_known'] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('agent,prefix', [('inference', 'mid-infer'), ('evaluation', 'mid-eval')])
+async def test_restore_verified_child_is_idempotent(db, agent, prefix):
+    from zevo.engine.run.adaptive_training import restore_checkpoint_link
+    run = await db.get(Run, 'r')
+    request = dict(run.lifecycle['adaptive_checkpoints']['new']['request'])
+    child = Ticket(id=f'{prefix}-new', run_id='r', agent_id=agent, lane='optimization',
+                   payload={'mid_training_checkpoint': request})
+    db.add(child)
+    await db.commit()
+    await restore_checkpoint_link(db, run, 'new', agent)
+    await db.commit()
+    await restore_checkpoint_link(db, run, 'new', agent)
+    assert run.lifecycle['adaptive_checkpoints']['new'][f'{agent}_ticket_id'] == child.id
+    notices = list((await db.scalars(select(TicketNotice).where(
+        TicketNotice.code == 'checkpoint.handoff_link_restored'))).all())
+    assert len(notices) == 1
+
+
+@pytest.mark.asyncio
+async def test_restore_rejects_mismatched_checkpoint(db):
+    from zevo.engine.run.adaptive_training import restore_checkpoint_link
+    run = await db.get(Run, 'r')
+    db.add(Ticket(id='mid-infer-new', run_id='r', agent_id='inference', lane='optimization',
+                  payload={'mid_training_checkpoint': {'ticket_id': 'train', 'step': 1}}))
+    await db.commit()
+    with pytest.raises(ValueError, match='identity'):
+        await restore_checkpoint_link(db, run, 'new', 'inference')
+    assert not run.lifecycle['adaptive_checkpoints']['new'].get('inference_ticket_id')
