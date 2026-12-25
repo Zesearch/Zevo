@@ -119,3 +119,19 @@ async def test_stale_batch_version_cannot_overwrite_newer_committed_revision(ses
         await b.rollback()
         await b.refresh(second)
         assert rm.batches(second)[0]["status"] == "published"
+
+
+@pytest.mark.asyncio
+async def test_summary_query_does_not_load_deferred_lifecycle(sessions):
+    from sqlalchemy import select, inspect
+    from sqlalchemy.orm import load_only
+    async with sessions() as s:
+        run = await s.scalar(select(Run).options(load_only(Run.id, Run.status, raiseload=True)))
+        assert 'lifecycle' in inspect(run).unloaded
+        run.status = 'awaiting_input'
+        await s.commit()
+        assert 'lifecycle' in inspect(run).unloaded
+        await s.refresh(run, ['lifecycle'])
+        run.lifecycle = {**run.lifecycle, 'other': 'updated'}
+        await s.commit()
+        assert run.lifecycle['other'] == 'updated'

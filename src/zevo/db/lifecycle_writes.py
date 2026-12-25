@@ -31,7 +31,7 @@ def merge_changes(base, local, current, path=()):
 
 def register(run_class):
     def remember(target, context, attrs=None):
-        if attrs is None or "lifecycle" in attrs:
+        if (attrs is None or "lifecycle" in attrs) and "lifecycle" not in inspect(target).unloaded:
             inspect(target).info[_BASE] = deepcopy(target.lifecycle)
 
     event.listen(run_class, "load", remember)
