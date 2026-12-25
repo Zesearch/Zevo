@@ -128,7 +128,7 @@ async def test_summary_query_does_not_load_deferred_lifecycle(sessions):
     async with sessions() as s:
         run = await s.scalar(select(Run).options(load_only(Run.id, Run.status, raiseload=True)))
         assert 'lifecycle' in inspect(run).unloaded
-        run.status = 'awaiting_input'
+        run.status = 'degraded'
         await s.commit()
         assert 'lifecycle' in inspect(run).unloaded
         await s.refresh(run, ['lifecycle'])
