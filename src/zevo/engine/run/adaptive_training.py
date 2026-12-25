@@ -153,6 +153,7 @@ def validate_request(request, ticket):
 
 async def reconcile_adaptive_training(session):
     await reconcile_checkpoint_stages(session)
+    await session.commit()
     return 0
 
 
@@ -604,10 +605,18 @@ async def reconcile_checkpoint_stages(session):
             from zevo.engine.run.steering import instruction_gate_active
             if await instruction_gate_active(session, run.id):
                 continue
+            for agent in ("inference", "evaluation"):
+                await restore_checkpoint_link(session, run, key, agent)
+            stages = dict((run.lifecycle or {}).get("adaptive_checkpoints", {}))
+            stage = stages[key]
             path, contract = checkpoint_contract(run, train)
             infer = await session.get(Ticket, stage.get("inference_ticket_id") or "")
             if not infer:
                 await wake_checkpoint_orchestrator(session, run, key, "inference")
+                continue
+            from zevo.engine.run.supervisor_handoff import waiting
+            if infer.status == "queued" and await waiting(session, infer):
+                await wake_checkpoint_orchestrator(session, run, key, "inference", infer)
                 continue
             if infer.status in {"failed", "cancelled"}:
                 await wake_checkpoint_orchestrator(session, run, key, "repair_inference", infer)
@@ -617,6 +626,9 @@ async def reconcile_checkpoint_stages(session):
             evaluation = await session.get(Ticket, stage.get("evaluation_ticket_id") or "")
             if evaluation is None:
                 await wake_checkpoint_orchestrator(session, run, key, "evaluation")
+                continue
+            if evaluation.status == "queued" and await waiting(session, evaluation):
+                await wake_checkpoint_orchestrator(session, run, key, "evaluation", evaluation)
                 continue
             if evaluation.status in {"failed", "cancelled"}:
                 await wake_checkpoint_orchestrator(session, run, key, "repair_evaluation", evaluation)
@@ -806,6 +818,35 @@ async def checkpoint_orchestration_history(session, run, train):
     return result
 
 
+async def restore_checkpoint_link(session, run, key, agent):
+    """Recover a lost pointer only to the exact engine-authored checkpoint child."""
+    from zevo.db import TicketNotice
+    if agent not in {"inference", "evaluation"}:
+        raise ValueError("invalid checkpoint stage")
+    stages = dict((run.lifecycle or {}).get("adaptive_checkpoints", {}))
+    stage = dict(stages.get(key) or {})
+    field = f"{agent}_ticket_id"
+    if not stage or stage.get(field) or stage.get("resume_queued"):
+        return
+    prefix = "mid-infer" if agent == "inference" else "mid-eval"
+    child = await session.get(Ticket, f"{prefix}-{key}", populate_existing=True)
+    if child is None:
+        return
+    request = stage["request"]
+    train = await session.get(Ticket, request["ticket_id"])
+    if (not train or train.run_id != run.id or child.run_id != run.id
+            or child.agent_id != agent or child.lane != "optimization"
+            or child.iteration != train.iteration
+            or (child.payload or {}).get("mid_training_checkpoint") != request):
+        raise ValueError("Existing checkpoint child identity does not match the verified handoff")
+    stage[field] = child.id
+    stages[key] = stage
+    run.lifecycle = {**run.lifecycle, "adaptive_checkpoints": stages}
+    session.add(TicketNotice(ticket_id=child.id, code="checkpoint.handoff_link_restored",
+        severity="info", body="Restored the verified checkpoint association to this existing Ticket; no work recreated."))
+    await session.flush()
+
+
 async def create_checkpoint_stage(session, run, body):
     """Orchestrator's POST /tickets, with verified frozen inputs and normal validation.
 
@@ -827,6 +868,7 @@ async def create_checkpoint_stage(session, run, body):
     key, agent = body.checkpoint_request_id, body.agent_id
     if agent not in {"inference", "evaluation"}:
         raise ValueError("invalid checkpoint stage")
+    await restore_checkpoint_link(session, run, key, agent)
     stages = dict((run.lifecycle or {}).get("adaptive_checkpoints", {}))
     stage = dict(stages.get(key) or {})
     if not stage or stage.get("resume_queued"):
@@ -845,6 +887,7 @@ async def create_checkpoint_stage(session, run, body):
     field = f"{agent}_ticket_id"
     existing = await session.get(Ticket, stage.get(field) or "")
     if existing and existing.status not in {"failed", "cancelled"}:
+        await session.commit()
         return existing
     if existing:
         attempted = (await session.execute(select(HeartbeatRun.id).where(
