@@ -12,6 +12,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import DBAPIError
 
 from zevo.contracts.training_selection import get_selected_training_method
 from zevo.paths import work_dir_root
@@ -1051,6 +1052,21 @@ async def validate_pipeline_bindings(db, *, owning_run, body, payload, inputs, c
     return payload, inputs
 
 
+async def _lock_run_for_ticket_creation(db: AsyncSession, run_id: str) -> Run | None:
+    """A busy publication is retryable backpressure, not a gateway timeout."""
+    try:
+        async with db.begin_nested():
+            return (await db.execute(select(Run).where(Run.id == run_id)
+                                     .with_for_update(nowait=True))).scalar_one_or_none()
+    except DBAPIError as exc:
+        if getattr(exc.orig, "sqlstate", None) != "55P03":
+            raise
+        raise HTTPException(503, {
+            "error": "run_busy", "retryable": True, "retry_after_seconds": 5,
+            "message": "Run state is being updated. Retry the same ticket creation request; no child was created by this request.",
+        }, headers={"Retry-After": "5"}) from exc
+
+
 @router.post("/tickets", response_model=CreateTicketResponse)
 async def create_ticket(
     body: CreateTicketBody,
@@ -1125,9 +1141,7 @@ async def create_ticket(
                 "single-stage Run; an existing Run already owns its runtime",
             )
         # validate run exists
-        r = (await db.execute(
-            select(Run).where(Run.id == run_id).with_for_update()
-        )).scalar_one_or_none()
+        r = await _lock_run_for_ticket_creation(db, run_id)
         if r is None:
             raise HTTPException(400, f"run {run_id!r} does not exist")
         owning_run = r
