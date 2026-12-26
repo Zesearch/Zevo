@@ -394,6 +394,13 @@ async def _run_one(agent_id: str, wakeup_id: str, queued_at: datetime) -> None:
                             w.reason = (f"{w.reason or ''} | skipped obsolete cron: ticket {target.status}")[:2000]
                             await s.commit()
                             return
+                        from zevo.engine.run.supervisor_handoff import obsolete_checkpoint_wakeup
+                        if await obsolete_checkpoint_wakeup(s, w, target):
+                            w.status = "completed"
+                            w.finished_at = datetime.now(timezone.utc)
+                            w.reason = (f"{w.reason or ''} | skipped obsolete checkpoint work")[:2000]
+                            await s.commit()
+                            return "obsolete"
                         from zevo.engine.run.input_validation import obsolete_input_review
                         if await obsolete_input_review(s, w, target):
                             w.status = "completed"

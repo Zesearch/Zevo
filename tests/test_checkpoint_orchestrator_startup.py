@@ -11,6 +11,7 @@ from zevo.engine.run.adaptive_training import checkpoint_orchestration_history, 
 from zevo.engine.run.input_validation import report_input_failure
 from zevo.engine.run.runner import _build_input
 from zevo.engine.run.supervisor import supervisor_input_signature
+from zevo.engine.run.supervisor_handoff import obsolete_checkpoint_wakeup
 
 
 @pytest_asyncio.fixture
@@ -35,6 +36,70 @@ async def db():
         await session.commit()
         yield session
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('phase', ['inference', 'evaluation', 'repair_inference', 'repair_evaluation', 'decision'])
+@pytest.mark.parametrize('status', ['queued', 'running'])
+async def test_same_work_not_requeued_when_child_or_version_changes(db, phase, status):
+    run = await db.get(Run, 'r')
+    await wake_checkpoint_orchestrator(db, run, 'new', phase)
+    original = (await wakes(db))[0]
+    original.status = status
+    child = Ticket(id='new-child', run_id='r', agent_id='inference', status='queued')
+    db.add(child)
+    await db.commit()
+    await wake_checkpoint_orchestrator(db, run, 'new', phase, child)
+    assert len(await wakes(db)) == 1
+    # A genuinely different checkpoint must not be suppressed by this work.
+    run.lifecycle = {**run.lifecycle, 'adaptive_checkpoints': {
+        **run.lifecycle['adaptive_checkpoints'],
+        'next': {'request': {'ticket_id': 'train', 'step': 2000}},
+    }}
+    await db.commit()
+    if status == 'running':
+        await wake_checkpoint_orchestrator(db, run, 'next', phase)
+        assert len(await wakes(db)) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('agent', ['inference', 'evaluation'])
+async def test_queued_handoff_becomes_obsolete_only_after_child_release(db, agent):
+    run, supervisor = await db.get(Run, 'r'), await db.get(Ticket, 'orch')
+    child = Ticket(id='child', run_id='r', agent_id=agent, status='queued')
+    notice = TicketNotice(ticket_id='child', code='ticket.awaiting_supervisor_completion', body='Awaiting handoff')
+    db.add_all([child, notice])
+    run.lifecycle = {**run.lifecycle, 'adaptive_checkpoints': {'new': {
+        'request': {'ticket_id': 'train'}, f'{agent}_ticket_id': 'child',
+    }}}
+    wake = AgentWakeupRequest(agent_id='orchestrator', ticket_id='orch', source='on_demand',
+        payload={'adaptive_checkpoint_request_id': 'new', 'adaptive_checkpoint_phase': agent})
+    db.add(wake)
+    await db.commit()
+    assert not await obsolete_checkpoint_wakeup(db, wake, supervisor)
+    notice.code = 'ticket.supervisor_handoff_released'
+    await db.commit()
+    assert await obsolete_checkpoint_wakeup(db, wake, supervisor)
+    child.status = 'failed'
+    wake.payload = {**wake.payload, 'adaptive_checkpoint_phase': 'repair_' + agent}
+    await db.commit()
+    assert not await obsolete_checkpoint_wakeup(db, wake, supervisor)
+    child.status = 'running'
+    await db.commit()
+    assert await obsolete_checkpoint_wakeup(db, wake, supervisor)
+
+
+@pytest.mark.asyncio
+async def test_completed_decision_skipped_but_explicit_instruction_preserved(db):
+    run, supervisor = await db.get(Run, 'r'), await db.get(Ticket, 'orch')
+    wake = AgentWakeupRequest(agent_id='orchestrator', ticket_id='orch', source='on_demand',
+                             payload={'adaptive_training_request_id': 'new'})
+    assert not await obsolete_checkpoint_wakeup(db, wake, supervisor)
+    run.lifecycle = {**run.lifecycle, 'adaptive_training_requests': {'new': {'status': 'decided'}}}
+    await db.commit()
+    assert await obsolete_checkpoint_wakeup(db, wake, supervisor)
+    wake.payload = {**wake.payload, 'run_instruction_id': 'user-request'}
+    assert not await obsolete_checkpoint_wakeup(db, wake, supervisor)
 
 
 @pytest.mark.asyncio

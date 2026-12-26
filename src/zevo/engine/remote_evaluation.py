@@ -154,6 +154,18 @@ def make_bundle(inp: EvaluationTaskInput, local: Path, remote: str) -> Path:
     return archive
 
 
+async def make_bundle_async(inp: EvaluationTaskInput, local: Path, remote: str) -> Path:
+    """Keep copying, large-field restoration, hashing and gzip off the event loop."""
+    task = asyncio.create_task(asyncio.to_thread(make_bundle, inp, local, remote))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # to_thread cannot stop its worker. Keep its temporary directory alive
+        # until it exits, without blocking other runs on the event loop.
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+
+
 def container_mounts(inp: EvaluationTaskInput, info: InfrastructureDeviceInfo, remote: str) -> list[str]:
     # Stage scripts live beside, not inside, the evaluation bundle. The
     # site's environment may also live in a sibling directory on the shared
@@ -298,7 +310,7 @@ async def run_remote(inp: EvaluationTaskInput, workspace_dir: str, event_sink=No
         await command(ssh(info, f'umask 077; mkdir -p -- {shlex.quote(remote)}'))
         with tempfile.TemporaryDirectory(prefix='zevo-evaluation-') as directory:
             temp = Path(directory)
-            archive = make_bundle(inp, temp, remote)
+            archive = await make_bundle_async(inp, temp, remote)
             (local / 'evaluation-bundle.sha256').write_text(digest(temp / 'bundle' / 'manifest.json') + '\n')
             body = launch_script(inp, info, remote,
                                  manifest_sha256=digest(temp / 'bundle/manifest.json'))
