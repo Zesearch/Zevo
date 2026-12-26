@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import tarfile
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -35,6 +36,54 @@ def cluster_contract(tmp_path):
         status_path=status, stdout_path='/scratch/eval/attempt-1/slurm-%j.out',
         stderr_path='/scratch/eval/attempt-1/slurm-%j.err',
         lifecycle_prologue=slurm_lifecycle_prologue(status), runtime_prologue=slurm_runtime_prologue())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cancel', [False, True])
+async def test_bundle_does_not_block_other_work_and_cancellation_keeps_worker_files(tmp_path, monkeypatch, cancel):
+    inp = work(tmp_path)
+    device = tmp_path / 'device.json'
+    device.write_text(InfrastructureDeviceInfo.model_validate(_device('cluster')).model_dump_json())
+    inp.device_info_path = str(device)
+    inp.remote_work_dir = '/scratch/eval/evaluation'
+    inp.slurm_job = cluster_contract(tmp_path)
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    paths = []
+    def blocked_bundle(inp, local, remote_path):
+        paths.append(local)
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(3), 'bundle blocked the event loop'
+        assert local.exists(), 'cancellation deleted an active worker directory'
+        (local / 'bundle').mkdir()
+        (local / 'bundle/manifest.json').write_text('{}')
+        archive = local / 'evaluation-bundle.tar.gz'
+        archive.write_bytes(b'bundle')
+        return archive
+    async def command(*args, **kwargs):
+        return ''
+    monkeypatch.setattr(remote, 'make_bundle', blocked_bundle)
+    monkeypatch.setattr(remote, 'command', command)
+    task = asyncio.create_task(remote.run_remote(inp, str(tmp_path)))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        if cancel:
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            assert paths[0].exists()
+        release.set()
+        if cancel:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            result = await task
+            assert result.output.status == 'deferred'
+        assert not paths[0].exists()
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 def test_bundle_runs_same_scoring_and_reuses_only_verified_results(tmp_path, monkeypatch):

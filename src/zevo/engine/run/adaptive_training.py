@@ -732,6 +732,14 @@ async def wake_checkpoint_orchestrator(session, run, key, phase, child=None):
         AgentWakeupRequest.ticket_id == run.supervisor_ticket_id,
         AgentWakeupRequest.status != "coalesced",
     ).order_by(AgentWakeupRequest.created_at.desc(), AgentWakeupRequest.id.desc()))).all()
+    from zevo.engine.run.supervisor_handoff import checkpoint_work_identity
+    identity = checkpoint_work_identity(payload)
+    if any(row.status in {"queued", "running"}
+           and checkpoint_work_identity(row.payload) == identity for row in rows):
+        # A newly persisted child changes the handoff token, not the work.
+        # The current activation owns completion and release of that child.
+        await session.commit()
+        return
     matching = [row for row in rows if
         ((row.payload or {}).get("adaptive_training_request_id") == key if phase == "decision" else
          (row.payload or {}).get("adaptive_checkpoint_request_id") == key

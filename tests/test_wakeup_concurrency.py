@@ -26,7 +26,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from zevo.db.models import (
-    Agent, AgentWakeupRequest, Base, InfraInstance, RunInstruction, Ticket, TicketNotice,
+    Agent, AgentWakeupRequest, Base, InfraInstance, Run, RunInstruction, Ticket, TicketNotice,
 )
 from zevo.engine.run.scheduler import wakeup_daemon as wd
 from zevo.engine.run.wakeup import queue_wakeup
@@ -412,6 +412,37 @@ async def test_stale_automatic_wakeup_cannot_revive_terminal_specialist(
         assert wakeup.status == "completed"
         assert wakeup.finished_at is not None
         assert "skipped obsolete wakeup" in wakeup.reason
+
+
+@pytest.mark.asyncio
+async def test_stale_checkpoint_wakeup_is_rechecked_under_ticket_lock(db, monkeypatch):
+    async with db() as s:
+        s.add(Run(id='run-1', status='running', metric='accuracy', lifecycle={'adaptive_checkpoints': {
+            'checkpoint': {'request': {'ticket_id': 'train'}, 'inference_ticket_id': 'child'},
+        }}))
+        s.add_all([
+            Ticket(id='orch', run_id='run-1', agent_id='orchestrator', status='succeeded'),
+            Ticket(id='child', run_id='run-1', agent_id='inference', status='running'),
+            AgentWakeupRequest(id='duplicate', agent_id='orchestrator', ticket_id='orch',
+                status='queued', source='on_demand', payload={
+                    'adaptive_checkpoint_request_id': 'checkpoint',
+                    'adaptive_checkpoint_phase': 'inference',
+                }),
+        ])
+        await s.commit()
+    @asynccontextmanager
+    async def lock(*args, **kwargs):
+        yield True
+    async def must_not_run(*args, **kwargs):
+        raise AssertionError('completed checkpoint handoff ran twice')
+    monkeypatch.setattr(wd, 'advisory_lock', lock)
+    monkeypatch.setattr(wd, '_process_wakeup', must_not_run)
+    assert await wd._run_one('orchestrator', 'duplicate', datetime.now(timezone.utc)) == 'obsolete'
+    async with db() as s:
+        wake = await s.get(AgentWakeupRequest, 'duplicate')
+        assert wake.status == 'completed' and wake.finished_at
+        assert (await s.get(Ticket, 'orch')).status == 'succeeded'
+        assert (await s.get(Ticket, 'child')).status == 'running'
 
 
 @pytest.mark.asyncio
