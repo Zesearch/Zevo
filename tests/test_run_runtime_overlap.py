@@ -88,6 +88,16 @@ def test_exact_exit_takes_precedence_over_poll_and_release():
     assert queue_timing(START, None, [resource(0), work], now=at(10)).excluded_seconds == 8 * 3600
 
 
+@pytest.mark.parametrize("state", ["COMPLETED", "FAILED", "CANCELLED", "TIMEOUT"])
+def test_late_terminal_backfill_does_not_extend_released_workload(state):
+    work = resource(0, 1, released=4, stage_start=1, state=state)
+    work.meta.update(workload_terminal_observed_at=at(100).isoformat(),
+                     monitor_last_at=at(100).isoformat())
+    result = queue_timing(START, None, [resource(0), work], now=at(101))
+    assert result.excluded_seconds == 98 * 3600
+    assert result.waiting_only
+
+
 def test_legacy_job_release_preserves_known_running_period():
     work = resource(0, 1, released=4, stage_start=1, state="COMPLETED")
     assert queue_timing(START, None, [resource(0), work], now=at(5)).excluded_seconds == 2 * 3600
@@ -111,7 +121,7 @@ def test_bounds_and_malformed_metadata():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("end_source", ["exit", "poll", "legacy_poll"])
+@pytest.mark.parametrize("end_source", ["exit", "poll", "legacy_poll", "late_poll"])
 async def test_api_dashboard_and_budget_agree_on_historical_overlap(end_source):
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as conn:
@@ -127,6 +137,9 @@ async def test_api_dashboard_and_budget_agree_on_historical_overlap(end_source):
             if i == 1 and end_source != "exit":
                 row.meta.pop("scheduler_event_exit_at")
                 row.meta["workload_terminal_observed_at" if end_source == "poll" else "monitor_last_at"] = at(4).isoformat()
+                if end_source == "late_poll":
+                    row.released_at = at(4)
+                    row.meta["workload_terminal_observed_at"] = at(100).isoformat()
             db.add(InfraInstance(id=str(i), run_id=run.id, **vars(row)))
         await db.commit()
         excluded, waiting = await _queue_wait_state_for_runs(db, [run])
