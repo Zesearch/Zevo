@@ -680,9 +680,13 @@ async def submit_workload(session, *, run, ticket, contract, info, heartbeat_id,
             row.release_reason = "retained allocation no longer live in Slurm"
             row.status = "released"
             continue
-        if meta.get("allocation_replan_pending") and state in {"RUNNING", "PENDING", "CONFIGURING", "COMPLETING"}:
+        if state == "COMPLETING" or (
+            meta.get("allocation_replan_pending") and state in {"RUNNING", "PENDING", "CONFIGURING"}
+        ):
             # Retirement was requested, not confirmed. Never publish another
             # workload or turn a normal draining interval into a stage failure.
+            # Slurm also drains naturally at the wall-time limit, without a
+            # Zevo replan marker. Keep polling until termination is confirmed.
             return waiting_submission(blocker=ticket, contract=contract, info=info,
                 heartbeat_id=heartbeat_id, sha256=sha256, continuation=continuation)
         if state not in {"RUNNING", "PENDING", "CONFIGURING"}:

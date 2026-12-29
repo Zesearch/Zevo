@@ -174,7 +174,13 @@ async def test_repair_and_cross_stage_allocation_reuse(tmp_path, monkeypatch, mo
             job, meta = await submit_workload(session, **kwargs)
             assert job == '' and meta['scheduler_state'] == 'WAITING_RESOURCES'
             assert not commands  # No reuse/publication while retirement owns it.
-        elif mode == 'per_run' and live in ('COMPLETING', 'UNKNOWN'):
+        elif mode == 'per_run' and live == 'COMPLETING':
+            job, meta = await submit_workload(session, **kwargs)
+            assert job == '' and meta['scheduler_state'] == 'WAITING_RESOURCES'
+            assert owner.released_at is None
+            assert not publication['attempted']
+            assert not any('sbatch --parsable' in c for c in commands)
+        elif mode == 'per_run' and live == 'UNKNOWN':
             with pytest.raises(ValueError, match='not reusable or terminal'):
                 await submit_workload(session, **kwargs)
             assert owner.released_at is None
