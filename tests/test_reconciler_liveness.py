@@ -1361,7 +1361,8 @@ async def test_all_registered_stages_stream_and_drain_phases(session, monkeypatc
     assert seen[-1]['telemetry_path'] == meta['log_path']
     await reconciler._drain_terminal_telemetry(session, row=row, run=run, ticket=ticket, meta=meta)
     assert meta['telemetry_drained'] is True
-    assert seen[-1]['replay_session'] is session
+    assert seen[-1]['replay_session'] is not session
+    assert seen[-1]['replay_commit_batches'] is True
 
 @pytest.mark.asyncio
 async def test_remote_evaluation_markers_retain_suite_progress_metadata(session):

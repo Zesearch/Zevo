@@ -37,7 +37,7 @@ from typing import Any
 
 from sqlalchemy import func, select, update as sa_update
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from zevo.contracts.tickets import TERMINAL_RUN_STATUSES, TERMINAL_TICKET_STATUSES
 from zevo.contracts.infrastructure import (
@@ -102,6 +102,8 @@ _SLURM_TERMINAL_STATES = {
     "NODE_FAIL", "OUT_OF_MEMORY", "PREEMPTED", "REVOKED", "TIMEOUT",
 }
 _SLURM_STATUS_STREAMS: dict[str, asyncio.Task[None]] = {}
+_SLURM_TERMINAL_REPLAY_SECONDS = 30
+_SLURM_REPLAY_BATCH_SIZE = 128
 
 
 def _meta_datetime(value: object) -> datetime | None:
@@ -212,6 +214,7 @@ async def _persist_slurm_execution_marker(
     execution_id: str | None = None,
     runtime_key: str = "slurm",
     log_path: str = "",
+    update_ticket_summary: bool = True,
 ) -> bool:
     """Idempotently turn one registered workload's markers into UI telemetry."""
     execution = await register_execution(
@@ -329,7 +332,7 @@ async def _persist_slurm_execution_marker(
             name, str(payload.get("benchmark_id") or benchmark_name),
         )
     if benchmark_name and not is_preflight_progress(payload):
-        if ticket is not None and ticket.agent_id == "inference":
+        if update_ticket_summary and ticket is not None and ticket.agent_id == "inference":
             try:
                 benchmark_index = int(payload.get("benchmark_index") or 0)
                 benchmark_total = int(payload.get("benchmark_total") or 0)
@@ -582,6 +585,7 @@ async def _stream_slurm_status_events(
     *, row_id: str, job_id: str, ticket_id: str, heartbeat_id: str,
     connection: dict[str, Any], status_path: str, telemetry_path: str = "",
     replay_session: AsyncSession | None = None,
+    replay_commit_batches: bool = False,
 ) -> None:
     """Stream lifecycle plus Train/Inference telemetry over one SSH session."""
     remote_paths = [status_path]
@@ -621,6 +625,20 @@ async def _stream_slurm_status_events(
                             if replay_session is not None else None)
         if replay_session is not None and (replay_heartbeat is None or replay_heartbeat.ticket_id != ticket_id):
             raise ValueError("terminal telemetry heartbeat does not match ticket")
+        replayed = set()
+        replay_pending = 0
+        if replay_session is not None:
+            # Sequence numbers are scoped to this immutable execution/log, not
+            # a high-water mark: a missing earlier event must still be recovered.
+            events = (await replay_session.execute(select(ExecutionEvent).where(
+                ExecutionEvent.heartbeat_id == heartbeat_id,
+            ))).scalars().all()
+            replayed = {
+                (event.event_type, event.attempt_id, (event.extras or {}).get("telemetry_sequence"))
+                for event in events
+                if (event.extras or {}).get("execution_id") == row_id
+                and (event.extras or {}).get("telemetry_sequence")
+            }
         # Workload summaries can exceed asyncio's 64 KiB readline limit.
         # Use the same chunked framing as CLI output for live and terminal
         # replay, so a large ordinary log record cannot strand later markers.
@@ -659,11 +677,18 @@ async def _stream_slurm_status_events(
                     payload.setdefault("attempt_id", current_attempt)
                     payload.setdefault("phase", current_phase)
                 if replay_session is not None:
+                    if (kind, current_attempt, sequence) in replayed:
+                        continue
                     await _persist_slurm_execution_marker(
                         replay_session, ticket_id=ticket_id, heartbeat=replay_heartbeat,
                         kind=kind, payload=payload, phase=current_phase, attempt_id=current_attempt,
                         execution_id=row_id, runtime_key=f"cluster:{job_id}", log_path=telemetry_path,
+                        update_ticket_summary=False,
                     )
+                    replay_pending += 1
+                    if replay_commit_batches and replay_pending >= _SLURM_REPLAY_BATCH_SIZE:
+                        await replay_session.commit()
+                        replay_pending = 0
                     continue
                 await _record_slurm_execution_marker(
                     row_id=row_id,
@@ -754,8 +779,9 @@ async def _drain_terminal_telemetry(session: AsyncSession, *, row: InfraInstance
     """Reconcile stdout before Collect; artifact verification remains the fallback.
 
     Replay is idempotent and scoped by resource row, heartbeat and log path.
-    Use the caller's transaction so progress writes cannot deadlock on Ticket
-    rows already modified by this reconcile pass.
+    Replay owns a separate transaction: cancelling a DB operation on timeout
+    must never invalidate the caller's completion/Collect transaction. Replay
+    does not update Ticket summaries, which the caller may already have locked.
     """
     if meta.get("telemetry_drained"):
         return
@@ -770,19 +796,29 @@ async def _drain_terminal_telemetry(session: AsyncSession, *, row: InfraInstance
     if task is not None:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+    # Failures in the caller's own DB work must reach its normal rollback;
+    # only errors from the isolated replay are safe to continue past.
+    connection = await _slurm_connection(run, session)
     try:
-        connection = await _slurm_connection(run, session)
         if not connection:
             raise ValueError("terminal telemetry connection unavailable")
-        await asyncio.wait_for(_stream_slurm_status_events(
-            row_id=row.id, job_id=row.instance_id, ticket_id=ticket.id,
-            heartbeat_id=heartbeat_id, connection=connection, status_path="",
-            telemetry_path=path, replay_session=session,
-        ), timeout=30)
+        ReplaySession = async_sessionmaker(session.bind, expire_on_commit=False)
+        async with ReplaySession() as replay_session:
+            async def replay_and_commit():
+                await _stream_slurm_status_events(
+                    row_id=row.id, job_id=row.instance_id, ticket_id=ticket.id,
+                    heartbeat_id=heartbeat_id, connection=connection, status_path="",
+                    telemetry_path=path, replay_session=replay_session,
+                    replay_commit_batches=True,
+                )
+                await replay_session.commit()
+            await asyncio.wait_for(replay_and_commit(), timeout=_SLURM_TERMINAL_REPLAY_SECONDS)
+        # The replay session is closed/rolled back before handling any error.
+        # Completion and the retry metadata below still use a healthy session.
         meta["telemetry_drained"] = True
         meta.pop("telemetry_drain_error", None)
         meta.pop("telemetry_drain_retry_at", None)
-    except (OSError, ValueError, RuntimeError, asyncio.TimeoutError) as exc:
+    except (OSError, ValueError, RuntimeError, asyncio.TimeoutError, SQLAlchemyError) as exc:
         meta["telemetry_drain_error"] = str(exc)[:300] or type(exc).__name__
         meta["telemetry_drain_retry_at"] = (datetime.now(timezone.utc) + _dt.timedelta(seconds=30)).isoformat()
         log.warning("[slurm-status] terminal drain for %s: %s", row.id, type(exc).__name__)
