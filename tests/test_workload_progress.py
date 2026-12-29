@@ -398,3 +398,159 @@ async def test_live_slurm_stream_keeps_progress_after_large_pool_summary(monkeyp
     assert events[-1]['payload']['step'] == 460
     assert events[-1]['payload']['total'] == 556
     assert all(event['row_id'] == 'execution' for event in events)
+
+
+@pytest.mark.asyncio
+async def test_terminal_drain_invalidated_session_still_queues_collect(tmp_path, monkeypatch):
+    """Reproduce cancellation while replay owns an invalid DB transaction."""
+    import asyncio
+    from unittest.mock import AsyncMock
+    from sqlalchemy import text
+    from zevo.db import InfraInstance, AgentWakeupRequest
+    from zevo.engine.run.scheduler import reconciler as r
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'replay.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with factory() as db:
+            run, ticket, heartbeat = await setup(db, 'inference')
+            meta = {'submission_heartbeat_id': heartbeat.id, 'submission_committed': True,
+                    'remote_workdir': '/work', 'log_path': '/work/out.log', 'scheduler_state': 'COMPLETED'}
+            row = InfraInstance(id='execution', instance_id='123', provider='cluster',
+                                ticket_id=ticket.id, run_id=run.id, status='released', meta=meta)
+            db.add(row)
+            await db.commit()
+            meta = dict(row.meta)
+            monkeypatch.setattr(r, '_slurm_connection', AsyncMock(return_value={'host': 'host', 'user': 'u'}))
+            monkeypatch.setattr(r, '_SLURM_TERMINAL_REPLAY_SECONDS', 0.05)
+            cancelled = asyncio.Event()
+
+            async def poisoned_replay(**kwargs):
+                replay = kwargs['replay_session']
+                assert replay is not db
+                await replay.execute(text('select 1'))
+                # SQLAlchemy invalidates a connection when an in-flight query
+                # is cancelled. Simulate that state, then let wait_for cancel.
+                connection = await replay.connection()
+                await connection.invalidate()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+
+            monkeypatch.setattr(r, '_stream_slurm_status_events', poisoned_replay)
+            await r._drain_terminal_telemetry(db, row=row, run=run, ticket=ticket, meta=meta)
+            assert cancelled.is_set()
+            assert meta['telemetry_drain_error'] == 'TimeoutError'
+            assert await r.finish_observed_workload(db, row, run, ticket, meta, 'COMPLETED', set()) == 1
+            await db.commit()
+        async with factory() as verify:
+            assert (await verify.get(Ticket, ticket.id)).status == 'queued'
+            wakes = (await verify.execute(select(AgentWakeupRequest).where(
+                AgentWakeupRequest.ticket_id == ticket.id))).scalars().all()
+            assert len(wakes) == 1
+            assert wakes[0].trigger_detail == 'job_completed'
+            assert (await verify.get(InfraInstance, row.id)).meta['telemetry_drain_retry_at']
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_terminal_replay_skips_registered_markers_but_recovers_holes(db, monkeypatch):
+    import asyncio
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from zevo.engine.run.scheduler import reconciler as r
+
+    run, ticket, heartbeat = await setup(db, 'inference')
+    ticket.summary = 'Current collection summary'
+    count = 2725
+    missing = {12, 2722, 2723, 2724, 2725}
+    now = datetime.now(timezone.utc).timestamp() - 10
+    lines = []
+    for seq in range(1, count + 1):
+        t = now + seq / 1000
+        if seq == count:
+            lines.append(f'__PROGRESS__:{ticket.id}:' + json.dumps({
+                'phase': 'generate', 'benchmark_name': 'Benchmark 0',
+                'benchmark_id': 'validation:0', 'step': 10, 'total': 10,
+                'benchmark_index': 1, 'benchmark_total': 6, 't': t,
+            }) + '\n')
+        else:
+            lines.append(f'__PHASE__:{ticket.id}:generating@{t}\n')
+        if seq not in missing:
+            db.add(ExecutionEvent(ticket_id=ticket.id, heartbeat_id=heartbeat.id,
+                attempt_id=heartbeat.id, event_type='phase', phase='generating',
+                extras={'execution_id': 'execution', 'telemetry_sequence': seq},
+                ts=r._marker_datetime(t)))
+    await db.commit()
+    calls = []
+    original = r._persist_slurm_execution_marker
+
+    async def persist(*args, **kwargs):
+        calls.append(kwargs['payload']['telemetry_sequence'])
+        return await original(*args, **kwargs)
+
+    async def spawn(*args, **kwargs):
+        stdout = asyncio.StreamReader()
+        stdout.feed_data(''.join(lines).encode())
+        stdout.feed_eof()
+        return SimpleNamespace(stdout=stdout, returncode=0, wait=AsyncMock(return_value=0),
+                               communicate=AsyncMock(return_value=(b'', b'')))
+
+    monkeypatch.setattr(r, '_persist_slurm_execution_marker', persist)
+    monkeypatch.setattr(r.asyncio, 'create_subprocess_exec', spawn)
+    await r._stream_slurm_status_events(row_id='execution', job_id='123',
+        ticket_id=ticket.id, heartbeat_id=heartbeat.id, connection={'host': 'host', 'user': 'u', 'key': '/test/key'},
+        status_path='', telemetry_path='/work/out.log', replay_session=db)
+    await db.commit()
+    assert set(calls) == missing
+    assert len(calls) == 5
+    assert len((await db.execute(select(ExecutionEvent))).scalars().all()) == count
+    assert ticket.summary == 'Current collection summary'
+
+
+@pytest.mark.asyncio
+async def test_terminal_replay_retains_committed_batches_on_failure(db, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from zevo.engine.run.scheduler import reconciler as r
+
+    _, ticket, heartbeat = await setup(db, 'inference')
+    ticket_id, heartbeat_id = ticket.id, heartbeat.id
+    now = datetime.now(timezone.utc).timestamp() - 10
+    lines = ''.join(f'__PHASE__:{ticket_id}:generating@{now + n / 1000}\n' for n in range(130))
+    exit_codes = iter([1, 0])
+    calls = []
+    original = r._persist_slurm_execution_marker
+
+    async def persist(*args, **kwargs):
+        calls.append(kwargs['payload']['telemetry_sequence'])
+        return await original(*args, **kwargs)
+
+    async def spawn(*args, **kwargs):
+        stdout = asyncio.StreamReader()
+        stdout.feed_data(lines.encode())
+        stdout.feed_eof()
+        code = next(exit_codes)
+        return SimpleNamespace(stdout=stdout, returncode=code, wait=AsyncMock(return_value=code),
+                               communicate=AsyncMock(return_value=(b'', b'')))
+
+    monkeypatch.setattr(r, '_persist_slurm_execution_marker', persist)
+    monkeypatch.setattr(r.asyncio, 'create_subprocess_exec', spawn)
+    kwargs = dict(row_id='execution', job_id='123', ticket_id=ticket_id, heartbeat_id=heartbeat_id,
+                  connection={'host': 'host', 'user': 'u', 'key': '/test/key'}, status_path='',
+                  telemetry_path='/work/out.log', replay_session=db, replay_commit_batches=True)
+    with pytest.raises(RuntimeError, match='SSH read failed'):
+        await r._stream_slurm_status_events(**kwargs)
+    await db.rollback()
+    assert len((await db.execute(select(ExecutionEvent))).scalars().all()) == 128
+    calls.clear()
+    await r._stream_slurm_status_events(**kwargs)
+    await db.commit()
+    assert calls == [129, 130]
+    assert len((await db.execute(select(ExecutionEvent))).scalars().all()) == 130
