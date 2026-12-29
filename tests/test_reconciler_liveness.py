@@ -419,8 +419,9 @@ async def test_normal_finalization_honors_explicit_manual_release(session, tmp_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("historical", [False, True])
 async def test_slurm_watcher_wakes_deferred_ticket_only_at_terminal(
-    session, monkeypatch,
+    session, monkeypatch, historical,
 ) -> None:
     import zevo.engine.run.scheduler.reconciler as reconciler
 
@@ -437,6 +438,9 @@ async def test_slurm_watcher_wakes_deferred_ticket_only_at_terminal(
             "submission_committed": True,
         },
     )
+    if historical:
+        job.released_at = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=10)
+        job.meta["workload_terminal_observed_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
     session.add_all([ticket, job])
     await session.commit()
 
@@ -457,6 +461,8 @@ async def test_slurm_watcher_wakes_deferred_ticket_only_at_terminal(
     assert job.status == "released"
     assert job.ready_at == job.created_at
     assert job.meta["workload_terminal_observed_at"]
+    if historical:
+        assert reconciler._meta_datetime(job.meta["workload_terminal_observed_at"]) == reconciler._aware(job.released_at)
     wakeups = (await session.execute(
         select(AgentWakeupRequest).where(
             AgentWakeupRequest.ticket_id == ticket.id,

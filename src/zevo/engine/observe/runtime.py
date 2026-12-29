@@ -73,6 +73,11 @@ def queue_timing(started_at, finished_at, rows: Iterable, *, now=None) -> QueueT
         stage_exit = _date(field("stage_exit", "scheduler_event_exit_at"))
         terminal_at = _date(field("terminal_observed", "workload_terminal_observed_at"))
         terminal = state in _TERMINAL
+        if terminal and terminal_at and released:
+            # A historical workload can be observed again long after release.
+            # That later observation must not resurrect execution during queue
+            # periods. Release is an upper bound, not an allocation start.
+            terminal_at = min(terminal_at, released)
         if terminal and not stage_exit and not terminal_at:
             # Older jobs predate the immutable terminal-observation timestamp.
             # Poll/release times bound completion, with polling-latency precision.
