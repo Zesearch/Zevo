@@ -256,3 +256,64 @@ async def test_interrupted_publication_is_not_replayed_after_restart(db):
     assert await preparation_already_queued(db, run, ticket,
         {'run_instruction_id': 'instruction', 'instruction_action': 'restart_activation'})
     assert row.released_at is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['per_run', 'per_stage', 'per_submission'])
+@pytest.mark.parametrize('terminal', ['TIMEOUT', 'COMPLETED', 'CANCELLED'])
+async def test_naturally_draining_allocation_waits_then_replaces_once(
+        db, tmp_path, monkeypatch, mode, terminal):
+    from zevo.engine.run import gpu_controller, remote_jobs
+    state = 'COMPLETING'
+    commands = []
+
+    async def retained_state(info, job_id):
+        assert job_id == '123'
+        return state
+
+    async def ssh(info, command, **kwargs):
+        commands.append(command)
+        return {'ok': True, 'stdout': '456\n'}
+
+    monkeypatch.setattr(gpu_controller, '_retained_allocation_state', retained_state)
+    monkeypatch.setattr(remote_jobs, '_ssh', ssh)
+    run = Run(id='run', metric='accuracy', gpu_allocation_mode=mode, status='running', iteration_budget=2)
+    ticket = Ticket(id='next', run_id='run', agent_id='inference', status='running')
+    owner = InfraInstance(id='owner', run_id='run', ticket_id=ticket.id,
+        provider='cluster', instance_id='123', gpu_count=4,
+        meta={'resource_request': True, 'controller_directory': '/controller', 'nodes': 1})
+    db.add_all([run, ticket, owner]); await db.commit()
+    inp = inputs(tmp_path)
+    import hashlib
+    from pathlib import Path
+    device = InfrastructureDeviceInfo.model_validate_json(Path(inp.device_info_path).read_text())
+    job_id, meta = await gpu_controller.submit_workload(
+        db, run=run, ticket=ticket, contract=inp.slurm_job, info=device,
+        heartbeat_id='hb', sha256=hashlib.sha256(Path(inp.slurm_job.script_path).read_bytes()).hexdigest())
+    assert job_id == ''
+    row = InfraInstance(id='queued', run_id=run.id, ticket_id=ticket.id,
+        provider='cluster', instance_id='', gpu_count=4,
+        meta={**meta, 'resource_request': True})
+    db.add(row)
+    _commit_slurm_submission(row, heartbeat_id='hb', stdout_path=inp.slurm_job.stdout_path,
+                            stderr_path=inp.slurm_job.stderr_path)
+    ticket.status = 'waiting_external'; await db.commit()
+    # A scheduler restart must preserve the wait without requesting Agent repair.
+    async with async_sessionmaker(db.bind, expire_on_commit=False)() as restarted:
+        for _ in range(2):
+            assert await dispatch_waiting_stages(restarted) == 0
+        await db.refresh(ticket); await db.refresh(owner); await db.refresh(row)
+        assert ticket.status == 'waiting_external'
+        assert owner.released_at is None
+        assert not row.meta.get('stage_queue_error')
+        assert not commands
+        state = terminal
+        dispatched = await dispatch_waiting_stages(restarted)
+        diagnostic = await restarted.get(Ticket, ticket.id)
+        assert dispatched == 1, diagnostic.error_message
+        assert await dispatch_waiting_stages(restarted) == 0
+    await db.refresh(owner); await db.refresh(row)
+    assert owner.released_at is not None
+    assert row.instance_id == '456'
+    assert 'stage_queue' not in row.meta
+    assert len([c for c in commands if 'sbatch --parsable' in c]) == 1
