@@ -172,3 +172,78 @@ async def test_source_preview_counts_final_rows_and_isolates_cached_sources(tmp_
         source="org/code", source_counts=counts,
     )
     assert not error and len(rows) == 23 and counts["org/math"] == 150
+
+
+@pytest.mark.asyncio
+async def test_legacy_aliases_share_one_index_and_ignore_v2_empty_cache(tmp_path, monkeypatch):
+    import asyncio
+    data = tmp_path / 'legacy.jsonl'
+    records = [
+        {'source_dataset_id':'org/a','messages':[]},
+        {'source_dataset':'org/b','messages':[]},
+        {'provenance':{'dataset_id':'org/c'},'prompt':'example'},
+        {'source':{'dataset':'org/d'},'prompt':'example'},
+    ]
+    data.write_text('\n'.join(json.dumps(r) for r in records))
+    receipt = receipt_for(tmp_path,data)
+    import hashlib
+    legacy_key = f"v2\nv1\n{'1'*64}\n{'2'*64}\n{data}\norg/a"
+    cache_dir=tmp_path/'.dataset-previews';cache_dir.mkdir()
+    legacy_id=hashlib.sha256(legacy_key.encode()).hexdigest()
+    (cache_dir/f'{legacy_id}.json').write_text(json.dumps({'identity':legacy_id,'rows':[],'source_counts':{'':4}}))
+    calls=[]
+    async def ssh(info,command,**kwargs):
+        calls.append(command)
+        await asyncio.sleep(0.01)
+        args=shlex.split(command)
+        return {'ok':True,'stdout':subprocess.check_output([sys.executable,*args[1:]],text=True)}
+    monkeypatch.setattr(dataset_preview,'_ssh',ssh)
+    results=await asyncio.gather(*[
+        dataset_preview.remote_training_preview(info=object(),dataset_path=str(data),receipt_path=receipt,source=f'org/{name}')
+        for name in 'abcd'
+    ])
+    assert len(calls)==1
+    assert all(len(rows)==1 and not error for rows,error in results)
+    # All sources survive release, not only the first source opened.
+    data.unlink()
+    for name in 'abcd':
+        counts={}
+        rows,error=await dataset_preview.remote_training_preview(info=None,dataset_path=str(data),receipt_path=receipt,source=f'org/{name}',source_counts=counts)
+        assert len(rows)==1 and not error and counts==dict.fromkeys(['org/a','org/b','org/c','org/d'],1)
+
+
+def test_source_reader_no_provenance_and_bounded_counts(tmp_path):
+    from zevo.engine.source_preview_reader import read_source_index
+    data=tmp_path/'rows.jsonl'
+    data.write_text(json.dumps({'messages':[]}))
+    body=read_source_index(str(data))
+    rows,error=dataset_preview._select_source(body,'org/a',{})
+    assert not rows and 'not recorded' in error
+    data.write_text('\n'.join(json.dumps({'source_dataset':'org/a','text':'x'*100}) for _ in range(5)))
+    body=read_source_index(str(data),max_bytes=200)
+    assert not body['complete'] and body['source_counts']=={}
+
+
+@pytest.mark.asyncio
+async def test_local_index_supports_csv_and_reuses_sample(tmp_path,monkeypatch):
+    from zevo.engine import source_preview_reader
+    data=tmp_path/'rows.csv';data.write_text('source_dataset,prompt\norg/a,one\norg/b,two\n')
+    rows,error=await dataset_preview.local_training_source_preview(dataset_path=str(data),source='org/a',source_counts={})
+    assert not error and rows[0]['prompt']=='one'
+    def no_read(*args,**kwargs):pytest.fail('second source must use shared cache')
+    monkeypatch.setattr(source_preview_reader,'read_source_index',no_read)
+    counts={}
+    rows,error=await dataset_preview.local_training_source_preview(dataset_path=str(data),source='org/b',source_counts=counts)
+    assert not error and rows[0]['prompt']=='two' and counts=={'org/a':1,'org/b':1}
+
+
+def test_source_subset_qualifiers_roll_up_without_changing_preview_records(tmp_path):
+    from zevo.engine.source_preview_reader import read_source_index
+    data=tmp_path/'rows.jsonl'
+    records=[{'source_dataset':'org/a::math','prompt':'one'},
+             {'source_dataset':'org/a::code','prompt':'two'},
+             {'source':{'dataset':'org/b'},'prompt':'three'}]
+    data.write_text('\n'.join(json.dumps(r) for r in records))
+    body=read_source_index(str(data))
+    assert body['source_counts']=={'org/a':2,'org/b':1}
+    assert body['sources']['org/a']==records[:2]

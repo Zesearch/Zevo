@@ -1,3 +1,4 @@
+import { datasetSources, sourceLabel } from "../lib/datasetSources";
 import { runRefreshInterval } from "../lib/polling";
 import { useMemo, useState } from "react";
 import useSWR from "swr";
@@ -11,7 +12,7 @@ import { Kicker } from "./zevo/primitives";
 
 export type Artifact = {
   id: string; ticket_id: string; role: string; path: string; local_path: string;
-  exists: boolean; availability: string; size_bytes: number;
+  exists: boolean | null; availability: string; size_bytes: number;
   meta: Record<string, unknown>; created_at: string;
 };
 
@@ -94,13 +95,6 @@ function importantParameters(value: unknown) {
   });
 }
 
-function datasetSources(meta: Record<string, unknown>): string[] {
-  const recipe = meta.data_recipe as Record<string, unknown> | undefined;
-  const name = meta.dataset_name || recipe?.dataset_name;
-  return typeof name === "string"
-    ? [...new Set(name.split(/\s+\+\s+/).map(value => value.trim()).filter(Boolean))]
-    : [];
-}
 
 function numberText(value: unknown): string {
   if (value == null || value === "") return "—";
@@ -131,16 +125,16 @@ function benchmarkPerformance(
 }
 
 export function IterationDetailsPanel({ run }: { run: RunDetail }) {
-  const { data: artifacts = [], error } = useSWR<Artifact[]>(
-    `/api/runs/${encodeURIComponent(run.id)}/artifacts`,
-    { refreshInterval: runRefreshInterval(run) },
+  const { data: artifacts = [], error, isLoading } = useSWR<Artifact[]>(
+    `/api/runs/${encodeURIComponent(run.id)}/artifacts?summary=true`,
+    { refreshInterval: runRefreshInterval(run), revalidateOnFocus: false },
   );
   const [selection, setSelection] = useState<Selection | null>(null);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [resultLane, setResultLane] = useState<"validation" | "test">("validation");
   const [previewPage, setPreviewPage] = useState(1);
   const [dataSource, setDataSource] = useState("");
-  const [sourceCounts, setSourceCounts] = useState<Record<string, number>>({});
+  const [sourceCounts, setSourceCounts] = useState<Record<string, Record<string, number>>>({});
   const [validationArtifactId, setValidationArtifactId] = useState<string | null>(null);
   const [testArtifactId, setTestArtifactId] = useState<string | null>(null);
   const detailArtifactId = selection?.kind === "inference"
@@ -152,9 +146,9 @@ export function IterationDetailsPanel({ run }: { run: RunDetail }) {
     detailArtifactId
       ? `/api/runs/${encodeURIComponent(run.id)}/artifacts/${detailArtifactId}?preview_page=${previewPage}&preview_page_size=10${selection?.kind === "data" && dataSource ? `&source=${encodeURIComponent(dataSource)}` : ""}`
       : null,
-    { keepPreviousData: false, onSuccess: (result) => {
+    { keepPreviousData: false, revalidateOnFocus: false, revalidateIfStale: false, onSuccess: (result) => {
       if (selection?.kind === "data") {
-        setSourceCounts((current) => ({ ...current, ...(result.meta.training_source_counts as Record<string, number> || {}) }));
+        setSourceCounts((current) => ({ ...current, [result.id]: { ...current[result.id], ...(result.meta.training_source_counts as Record<string, number> || {}) } }));
       }
     } },
   );
@@ -179,6 +173,7 @@ export function IterationDetailsPanel({ run }: { run: RunDetail }) {
   }, [artifacts, run.tickets]);
 
   if (error) return <div className="rounded-bezel border border-coral-500/30 p-4 text-sm text-coral-300">Failed to load iteration details.</div>;
+  if (isLoading) return <div role="status" className="rounded-bezel border border-hair p-8 text-center text-sm text-dim">Loading iteration details…</div>;
   if (!groups.length) return <div className="rounded-bezel border border-dashed border-hair p-8 text-center text-sm text-dim">—</div>;
 
   const ticketById = new Map(run.tickets.map((ticket) => [ticket.id, ticket]));
@@ -325,7 +320,7 @@ export function IterationDetailsPanel({ run }: { run: RunDetail }) {
             <div className="grid grid-cols-1 divide-y divide-hair md:grid-cols-2 xl:grid-cols-5 xl:divide-x xl:divide-y-0">
               <Fact
                 label="Data"
-                value={group.kind === "baseline" || !data ? "—" : `Train ${numberText(dataMeta.training_rows)} · ${sources.length === 1 ? sources[0].split("/").at(-1) : `${sources.length || "—"} sources`}`}
+                value={group.kind === "baseline" || !data ? "—" : `Train ${numberText(dataMeta.training_rows)} · ${sources.length === 1 ? sourceLabel(sources[0]) : `${sources.length || "—"} sources`}`}
                 onClick={group.kind !== "baseline" && data ? () => {
                   setPreviewPage(1);
                   setDataSource(sources.length > 1 ? sources[0] : "");
@@ -477,7 +472,7 @@ export function IterationDetailsPanel({ run }: { run: RunDetail }) {
                   <button key={source} type="button" title={source}
                     onClick={() => { setDataSource(source); setPreviewPage(1); }}
                     className={`btn ${dataSource === source ? "btn-brass" : ""}`}>
-                    {source.split("/").at(-1)} · {numberText(sourceCounts[source] ?? (detail?.meta.training_source_counts as Record<string, number> | undefined)?.[source])}
+                    {sourceLabel(source)} · {numberText(sourceCounts[selection.artifactId || ""]?.[source] ?? (detail?.meta.training_source_counts as Record<string, number> | undefined)?.[source])}
                   </button>
                 ))}
               </div>
