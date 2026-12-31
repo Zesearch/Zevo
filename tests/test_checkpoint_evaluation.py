@@ -37,6 +37,7 @@ def bundle(root):
 @pytest.mark.parametrize('streamed', [False, True])
 @pytest.mark.parametrize('recover', [False, True])
 async def test_checkpoint_pipeline_serial_and_retryable(tmp_path, monkeypatch, final, streamed, recover, handoff_error):
+    from datetime import datetime, timezone
     from zevo.engine.run import remote_jobs
     from zevo.engine.agent.drivers.evaluation_runner import EvaluationRunnerDriver
     from zevo.engine.run.runner import _advance_measurements, _maybe_wake_supervisor, _apply_run_score_monitor
@@ -76,7 +77,9 @@ async def test_checkpoint_pipeline_serial_and_retryable(tmp_path, monkeypatch, f
                                   'remote_workdir': '/remote/train-1', 'log_path': '/remote/train-1/slurm-123.out'})
         db.add_all([Agent(id=a, name=a, title=a, identity_path='') for a in ('inference', 'evaluation')])
         db.add_all([run, train, job, Ticket(id='orch', run_id='r', agent_id='orchestrator', status='succeeded'),
-                    HeartbeatRun(id='hb', ticket_id=train.id, agent_id='train', driver='stub', model='stub')])
+                    # Submission has handed ownership to the external workload.
+                    HeartbeatRun(id='hb', ticket_id=train.id, agent_id='train', driver='stub', model='stub',
+                                 finished_at=datetime.now(timezone.utc), exit_code=0)])
         await db.commit()
         if streamed:
             db.add(ExecutionEvent(ticket_id=train.id, heartbeat_id='hb', attempt_id='attempt', event_type='progress',
