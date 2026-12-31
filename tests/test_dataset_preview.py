@@ -144,3 +144,31 @@ async def test_receipt_mismatch_never_reads_an_unverified_file(tmp_path, monkeyp
         info=object(), dataset_path="/remote/prepared.jsonl", receipt_path=receipt,
     )
     assert not rows and "does not match" in error
+
+
+@pytest.mark.asyncio
+async def test_source_preview_counts_final_rows_and_isolates_cached_sources(tmp_path, monkeypatch):
+    data = tmp_path / "mixed.jsonl"
+    data.write_text("\n".join(json.dumps({"source": {"dataset": source}, "id": i})
+        for source, count in [("org/math", 150), ("org/code", 23)] for i in range(count)))
+    receipt = receipt_for(tmp_path, data)
+    async def ssh(info, command, **kwargs):
+        args = shlex.split(command)
+        return {"ok": True, "stdout": subprocess.check_output([sys.executable, *args[1:]], text=True)}
+    monkeypatch.setattr(dataset_preview, "_ssh", ssh)
+    for source, size in [("org/math", 100), ("org/code", 23)]:
+        counts = {}
+        rows, error = await dataset_preview.remote_training_preview(
+            info=object(), dataset_path=str(data), receipt_path=receipt,
+            source=source, source_counts=counts,
+        )
+        assert not error and len(rows) == size
+        assert all(row["source"]["dataset"] == source for row in rows)
+        assert counts == {"org/math": 150, "org/code": 23}
+    data.unlink()
+    counts = {}
+    rows, error = await dataset_preview.remote_training_preview(
+        info=None, dataset_path=str(data), receipt_path=receipt,
+        source="org/code", source_counts=counts,
+    )
+    assert not error and len(rows) == 23 and counts["org/math"] == 150

@@ -46,6 +46,7 @@ type Selection = {
   kind: DetailKind;
   configuration?: unknown;
   dataRows?: unknown;
+  sources?: string[];
   validationRows?: unknown;
   testRows?: unknown;
   evaluation?: EvaluationPerformance;
@@ -93,19 +94,12 @@ function importantParameters(value: unknown) {
   });
 }
 
-function datasetName(meta: Record<string, unknown>): string {
-  const recipe = (
-    meta.data_recipe && typeof meta.data_recipe === "object" && !Array.isArray(meta.data_recipe)
-      ? meta.data_recipe as Record<string, unknown>
-      : {}
-  );
-  const source = text(meta.dataset_name || recipe.dataset_name);
-  if (source === "—") return source;
-  const clean = source.split("@")[0].split(/[?#]/)[0].replace(/\/+$/, "");
-  const parts = clean.split("/").filter(Boolean);
-  let name = parts.at(-1) || clean;
-  if (/\.(csv|jsonl?|ndjson|parquet|pq)$/i.test(name) && parts.length > 1) name = parts.at(-2)!;
-  return name.replace(/\.(csv|jsonl?|ndjson|parquet|pq)$/i, "") || "—";
+function datasetSources(meta: Record<string, unknown>): string[] {
+  const recipe = meta.data_recipe as Record<string, unknown> | undefined;
+  const name = meta.dataset_name || recipe?.dataset_name;
+  return typeof name === "string"
+    ? [...new Set(name.split(/\s+\+\s+/).map(value => value.trim()).filter(Boolean))]
+    : [];
 }
 
 function numberText(value: unknown): string {
@@ -145,6 +139,8 @@ export function IterationDetailsPanel({ run }: { run: RunDetail }) {
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [resultLane, setResultLane] = useState<"validation" | "test">("validation");
   const [previewPage, setPreviewPage] = useState(1);
+  const [dataSource, setDataSource] = useState("");
+  const [sourceCounts, setSourceCounts] = useState<Record<string, number>>({});
   const [validationArtifactId, setValidationArtifactId] = useState<string | null>(null);
   const [testArtifactId, setTestArtifactId] = useState<string | null>(null);
   const detailArtifactId = selection?.kind === "inference"
@@ -154,8 +150,13 @@ export function IterationDetailsPanel({ run }: { run: RunDetail }) {
     : selection?.artifactId;
   const { data: detail, error: previewError } = useSWR<ArtifactDetail>(
     detailArtifactId
-      ? `/api/runs/${encodeURIComponent(run.id)}/artifacts/${detailArtifactId}?preview_page=${previewPage}&preview_page_size=10`
+      ? `/api/runs/${encodeURIComponent(run.id)}/artifacts/${detailArtifactId}?preview_page=${previewPage}&preview_page_size=10${selection?.kind === "data" && dataSource ? `&source=${encodeURIComponent(dataSource)}` : ""}`
       : null,
+    { keepPreviousData: false, onSuccess: (result) => {
+      if (selection?.kind === "data") {
+        setSourceCounts((current) => ({ ...current, ...(result.meta.training_source_counts as Record<string, number> || {}) }));
+      }
+    } },
   );
 
   const groups = useMemo(() => {
@@ -231,6 +232,7 @@ export function IterationDetailsPanel({ run }: { run: RunDetail }) {
             : Number(item.iteration) === group.num && item.source !== "baseline"
         )) || run.history.find((item) => Number(item.iteration) === group.num);
         const dataMeta = data?.meta || {};
+        const sources = datasetSources(dataMeta);
         const trainMeta = train?.meta || {};
         const inferMeta = infer?.meta || {};
         const validationArtifacts = validationPredictions.map((item, index) => ({
@@ -323,12 +325,15 @@ export function IterationDetailsPanel({ run }: { run: RunDetail }) {
             <div className="grid grid-cols-1 divide-y divide-hair md:grid-cols-2 xl:grid-cols-5 xl:divide-x xl:divide-y-0">
               <Fact
                 label="Data"
-                value={group.kind === "baseline" || !data ? "—" : `Train ${numberText(dataMeta.training_rows)} · ${datasetName(dataMeta)}`}
+                value={group.kind === "baseline" || !data ? "—" : `Train ${numberText(dataMeta.training_rows)} · ${sources.length === 1 ? sources[0].split("/").at(-1) : `${sources.length || "—"} sources`}`}
                 onClick={group.kind !== "baseline" && data ? () => {
                   setPreviewPage(1);
+                  setDataSource(sources.length > 1 ? sources[0] : "");
+                  setSourceCounts({});
                   setSelection({
                     artifactId: data.id,
-                    title: "Dataset preview",
+                    title: sources.length > 1 ? "Sources" : "Dataset preview",
+                    sources,
                     kind: "data",
                     dataRows: dataMeta.training_rows,
                   });
@@ -462,6 +467,17 @@ export function IterationDetailsPanel({ run }: { run: RunDetail }) {
                     }`}
                   >
                     {item.name} · {numberText(item.rows)}
+                  </button>
+                ))}
+              </div>
+            )}
+            {selection.kind === "data" && (selection.sources?.length || 0) > 1 && (
+              <div className="mb-3 flex flex-wrap gap-2">
+                {selection.sources!.map((source) => (
+                  <button key={source} type="button" title={source}
+                    onClick={() => { setDataSource(source); setPreviewPage(1); }}
+                    className={`btn ${dataSource === source ? "btn-brass" : ""}`}>
+                    {source.split("/").at(-1)} · {numberText(sourceCounts[source] ?? (detail?.meta.training_source_counts as Record<string, number> | undefined)?.[source])}
                   </button>
                 ))}
               </div>

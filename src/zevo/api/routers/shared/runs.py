@@ -3779,6 +3779,7 @@ async def get_artifact_detail(
     run_id: str, artifact_id: str, request: Request,
     preview_page: int = Query(1, ge=1, le=10),
     preview_page_size: int = Query(10, ge=1, le=50),
+    source: str = "",
     db: AsyncSession = Depends(get_db),
 ) -> ArtifactDetail:
     """Artifact detail + a cheap preview. Text/JSONL files: first 8KB.
@@ -3825,11 +3826,14 @@ async def get_artifact_detail(
         from zevo.engine.dataset_preview import remote_training_preview
         from zevo.engine.run.remote_jobs import _device_info_for_ticket
 
+        source_counts: dict[str, int] = {}
         sample, preview_error = await remote_training_preview(
             info=await _device_info_for_ticket(db, tk),
             dataset_path=wp.path,
             receipt_path=str(meta.get("remote_data_receipt_path") or ""),
+            source=source, source_counts=source_counts,
         )
+        meta["training_source_counts"] = source_counts
         preview_total_rows = len(sample)
         preview_rows = sample[preview_offset:preview_offset + preview_page_size]
         preview_columns = _preview_columns(preview_rows)
@@ -3990,6 +3994,26 @@ async def get_artifact_detail(
         except (OSError, ValueError, json.JSONDecodeError):
             preview_rows = []
             preview_columns = []
+
+    if source and availability == "local" and wp.role == "training_dataset":
+        from zevo.engine.dataset_preview import _REMOTE_READ
+        import subprocess
+        import sys
+        try:
+            result = await run_in_threadpool(
+                subprocess.run, [sys.executable, "-c", _REMOTE_READ, str(p), source],
+                capture_output=True, text=True, timeout=15, check=True,
+            )
+            sample_body = json.loads(result.stdout)
+            sample = sample_body.get("rows", [])
+            meta["training_source_counts"] = sample_body.get("source_counts", {})
+            preview_total_rows = len(sample)
+            preview_rows = sample[preview_offset:preview_offset + preview_page_size]
+            preview_columns = _preview_columns(preview_rows)
+            preview = "No preview available for this source." if not preview_rows else ""
+        except (OSError, ValueError, subprocess.SubprocessError):
+            preview_rows, preview_columns = [], []
+            preview = "Unable to load this source preview."
 
     return ArtifactDetail(
         id=wp.id, ticket_id=wp.ticket_id, role=wp.role, path=wp.path,
