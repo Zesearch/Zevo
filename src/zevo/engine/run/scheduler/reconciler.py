@@ -481,6 +481,12 @@ async def _record_slurm_status_event(
         if result is None:
             return False
         row, ticket = result
+        # The stream and poller must serialize with instruction replacement;
+        # neither may write a stale JSON snapshot over its supersession marker.
+        await session.execute(select(Run).where(Run.id == row.run_id).with_for_update())
+        ticket = (await session.scalars(select(Ticket).where(Ticket.id == ticket.id)
+            .with_for_update().execution_options(populate_existing=True))).one()
+        await session.refresh(row)
         if (
             row.instance_id != job_id
             or row.released_at is not None
@@ -511,7 +517,7 @@ async def _record_slurm_status_event(
             meta["monitor_next_at"] = (
                 now + _dt.timedelta(seconds=interval)
             ).isoformat()
-            if bool(meta.get("submission_committed")):
+            if bool(meta.get("submission_committed")) and not meta.get("superseded_by_instruction_id"):
                 _mark_slurm_job_running(
                     session=session, row=row, ticket=ticket, meta=meta,
                     observed_at=occurred_at, stage_event=True,
@@ -1008,20 +1014,24 @@ async def _reconcile_slurm_stage_jobs(
             )
 
     now = datetime.now(timezone.utc)
-    # A terminal Slurm row can be patched by the collecting Agent while that
-    # same collect activation is still validating artifacts.  If watcher
-    # metadata was absent (legacy row) or concurrently repaired, ticket.status
-    # alone is insufficient: changing ``running`` back to ``queued`` here
-    # creates a duplicate collect wakeup beside the live one.
-    active_collect_ticket_ids = set((await session.execute(
-        select(HeartbeatRun.ticket_id).where(
-            HeartbeatRun.finished_at.is_(None),
-            HeartbeatRun.activation_phase == "collect",
-        )
-    )).scalars().all())
     checked = 0
     resumed = 0
     for row, run, ticket in newest:
+        # Match publication/replacement lock order and reload control metadata:
+        # observations must not erase a concurrently committed supersession.
+        run = (await session.scalars(select(Run).where(Run.id == run.id)
+            .with_for_update(skip_locked=True).execution_options(populate_existing=True))).one_or_none()
+        if run is None:
+            continue
+        ticket = (await session.scalars(select(Ticket).where(Ticket.id == ticket.id)
+            .with_for_update().execution_options(populate_existing=True))).one()
+        await session.refresh(row)
+        from zevo.engine.run.runner import _latest_slurm_resource_request
+        latest = await _latest_slurm_resource_request(session, ticket)
+        if ((latest is not None and latest.id != row.id) or run.cancel_requested_at
+                or run.status in TERMINAL_RUN_STATUSES or ticket.status in TERMINAL_TICKET_STATUSES):
+            await session.commit()
+            continue
         meta = dict(row.meta or {})
         if not meta.get("submission_committed"):
             # The submit Result and the handoff marker are committed together,
@@ -1044,7 +1054,7 @@ async def _reconcile_slurm_stage_jobs(
                     meta["submission_committed_at"] = _aware(
                         deferred_result.created_at
                     ).isoformat()
-                    row.meta = meta
+                    row.meta = dict(meta)
                     log.warning(
                         "[slurm] recovered submission handoff for ticket %s job %s",
                         ticket.id, row.instance_id,
@@ -1054,6 +1064,7 @@ async def _reconcile_slurm_stage_jobs(
         # cannot alter Ticket ownership or schedule collect.
         committed = bool(meta.get("submission_committed"))
         if not committed and not str(meta.get("submission_heartbeat_id") or ""):
+            await session.commit()
             continue
         state = _normalise_slurm_state(str(meta.get("scheduler_state") or ""))
         previous_state = state
@@ -1066,6 +1077,7 @@ async def _reconcile_slurm_stage_jobs(
         exit_event_pending = bool(meta.get("scheduler_event_exit_pending"))
         due_at = _meta_datetime(meta.get("monitor_next_at"))
         if not terminal and due_at is not None and due_at > now:
+            await session.commit()
             continue
 
         if not terminal:
@@ -1162,7 +1174,7 @@ async def _reconcile_slurm_stage_jobs(
             meta["monitor_next_at"] = (now + _dt.timedelta(seconds=interval)).isoformat()
 
         if state == "RUNNING":
-            if committed:
+            if committed and not meta.get("superseded_by_instruction_id"):
                 _mark_slurm_job_running(
                     session=session, row=row, ticket=ticket, meta=meta,
                     observed_at=now,
@@ -1205,8 +1217,9 @@ async def _reconcile_slurm_stage_jobs(
                 meta.get("scheduler_reason") or f"Slurm job {state.lower()}"
             )[:2000]
             meta["monitor_terminal"] = True
-            resumed += await finish_observed_workload(session, row, run, ticket, meta, state, active_collect_ticket_ids)
-        row.meta = meta
+            resumed += await finish_observed_workload(session, row, run, ticket, meta, state, set())
+        row.meta = dict(meta)
+        await session.commit()
 
     await session.commit()
     return checked, resumed
@@ -1214,6 +1227,14 @@ async def _reconcile_slurm_stage_jobs(
 
 async def finish_observed_workload(session, row, run, ticket, meta, state, active_collect_ticket_ids):
     """Shared verified checkpoint/terminal handoff, independent of transport."""
+    # Any live activation owns the Ticket, including instruction, repair and
+    # continuation phases. Query at handoff, not once before remote polling.
+    active = await session.scalar(select(HeartbeatRun.id).where(
+        HeartbeatRun.ticket_id == ticket.id,
+        HeartbeatRun.finished_at.is_(None),
+    ).limit(1))
+    if active is not None or meta.get("superseded_by_instruction_id"):
+        return 0
     if state == "COMPLETED" and not meta.get("superseded_by_instruction_id"):
         from zevo.engine.run.adaptive_training import handle_checkpoint_yield, report_checkpoint_handoff_failure
         try:
@@ -1236,7 +1257,7 @@ async def finish_observed_workload(session, row, run, ticket, meta, state, activ
         ticket.summary = f"Workload {row.instance_id} finished: {state}"
         ticket.error_message = ""
         meta["collect_wakeup_queued"] = True
-        row.meta = meta
+        row.meta = dict(meta)
         await session.flush()
         from zevo.engine.run.wakeup import queue_wakeup
         await queue_wakeup(

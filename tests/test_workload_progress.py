@@ -416,6 +416,9 @@ async def test_terminal_drain_invalidated_session_still_queues_collect(tmp_path,
     try:
         async with factory() as db:
             run, ticket, heartbeat = await setup(db, 'inference')
+            # The submit activation ended before its remote workload completed.
+            heartbeat.finished_at = datetime.now(timezone.utc)
+            heartbeat.exit_code = 0
             meta = {'submission_heartbeat_id': heartbeat.id, 'submission_committed': True,
                     'remote_workdir': '/work', 'log_path': '/work/out.log', 'scheduler_state': 'COMPLETED'}
             row = InfraInstance(id='execution', instance_id='123', provider='cluster',
