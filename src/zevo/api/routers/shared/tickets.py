@@ -772,17 +772,11 @@ async def validate_pipeline_bindings(db, *, owning_run, body, payload, inputs, c
                 "Train requires a verified data_signature from its Data ticket"
             )
         payload["data_signature"] = data_signature
-        data_device = dict((data_ticket.inputs or {}).get("device_info") or {})
-        train_device = dict((inputs or {}).get("device_info") or {})
-        if (
-            data_device.get("source_ticket_id")
-            and data_device.get("source_ticket_id")
-            != train_device.get("source_ticket_id")
-        ):
-            raise ValueError(
-                "Train must reuse the same remote data plane that prepared "
-                "its Data artifact; create a new Data ticket after changing host"
-            )
+        from zevo.engine.training_data_access import validate_training_data_device
+        await validate_training_data_device(
+            db, run_id=run_id, data_ticket=data_ticket,
+            train_inputs=inputs, data_product=data_product,
+        )
         payload = TrainPayload.model_validate(payload).model_dump()
         baseline_config = await source_ticket("inference_config", "inference")
         if (

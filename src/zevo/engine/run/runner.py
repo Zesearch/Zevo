@@ -1235,6 +1235,16 @@ async def _build_train_input(
         run=run, ticket=ticket, work_dir=work_dir, filename="train.sbatch",
         device_info_path=device_info_path, session=session, stage="train",
     )
+    # Contract planning does not allocate GPUs. Verify a changed route before
+    # submission, but never block collection of an already completed workload.
+    if slurm_job.phase == "submit" and dataset_product is not None:
+        data_ticket = await session.get(Ticket, dataset_product.ticket_id)
+        if data_ticket is not None and data_ticket.agent_id == "data":
+            from zevo.engine.training_data_access import validate_training_data_device
+            await validate_training_data_device(
+                session, run_id=run.id, data_ticket=data_ticket,
+                train_inputs=inputs, data_product=dataset_product, verify_remote=True,
+            )
     continuation = None
     if slurm_job.phase == "submit" and slurm_job.attempt > 1:
         prior = await _latest_slurm_resource_request(session, ticket)

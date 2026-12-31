@@ -37,7 +37,7 @@ Orchestrator
 Iteration N >= 1
   -> Orchestrator continues the active model/method/data branch
      or selects a justified change of data, method, or model
-  -> Infrastructure purpose=train only when the prior remote plane is unavailable
+  -> Infrastructure purpose=train when resource requirements or the remote plane change
   -> Data N on that plane only if the recipe changes; otherwise reuse latest Data
   -> Train N (bind exact data_signature; parent selected from Run history)
   -> Orchestrator
@@ -204,6 +204,14 @@ Acquisition and synthesis also use that plane. On cloud instances provisioning
 may start billing during preparation; on clusters, remote preparation follows
 the supplied stage resource contract and does not imply a GPU requirement.
 
+Compute planning and artifact location are separate for every stage. Changing
+Infrastructure does not migrate files: ensure each downstream stage can access
+its data, model/checkpoint and configuration before using the new route. Shared
+storage can preserve paths; across independent hosts migrate and verify required
+artifacts first. Preserve frozen measurement settings and full optimizer state
+when resuming training. Evaluation stages their scoring bundle onto the chosen
+route. Do not rewrite completed Tickets or claim a migration that was not verified.
+
 Read `runtime.gpu_allocation_mode`; this is fixed for the Run.
 The retained modes, per_run and per_stage, retain resources during repair.
 Do not emit a release or replacement merely because a generated program failed.
@@ -297,9 +305,10 @@ once. A child caller cannot add or replace customization after Run creation.
 }
 ```
 
-Bind `device_info` for every `prepare_run_data` Ticket. Reuse the same remote
-route for later Data revisions and Train; never select a local preparation path
-based on the source type.
+Bind `device_info` for every `prepare_run_data` Ticket. Reuse accessible remote
+data for later revisions and Train; a different Infrastructure ticket is allowed
+when resource requirements change. Never select a local preparation path based
+on the source type.
 
 Iteration 0 Data prepares training data without access to Validation. After it
 succeeds, the engine freezes and binds the Validation package.
@@ -365,8 +374,13 @@ scoring populations retain their existing restrictions.
 Data downloads or uploads the source once to the remote plane, performs detect,
 analysis, transformation and preparation there, and returns only a remote
 dataset pointer plus compact local receipts. Never ask it to copy the dataset
-back. After Data N succeeds, bind both Train data inputs from Data N and bind
-the same Infrastructure ticket Data used. The Validation
+back. After Data N succeeds, bind both Train data inputs from Data N. Train may
+bind a replacement Infrastructure contract: before submission the engine checks
+the registered dataset path on the selected host against the original receipt
+and SHA-256. A CPU/GPU/partition change does not require regenerating Data. If
+storage changes, first migrate the exact dataset to its registered path, or
+prepare a new Data artifact; an infra ID alone is not evidence of accessibility.
+The Validation
 artifact was attached to that Ticket by the engine after Data finished and
 remains byte-identical to iteration 0. Never change Validation/Test,
 their evaluator, answer fields, population/order, submission schema, or the
