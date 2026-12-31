@@ -1390,3 +1390,82 @@ async def test_remote_evaluation_markers_retain_suite_progress_metadata(session)
     assert {row.extras['phase'] for row in rows} == {'suite_start', 'benchmark_complete'}
     assert all(row.extras['benchmark_total'] == 16 for row in rows)
     assert next(row for row in rows if row.extras['phase'] == 'benchmark_complete').extras['completed_benchmarks'] == [{'id': 'test:0', 'name': 'A'}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('phase', ['instruction', 'repair', 'continue', 'submit', 'collect'])
+@pytest.mark.parametrize('state', ['COMPLETED', 'FAILED'])
+async def test_terminal_workload_cannot_take_ticket_from_live_activation(session, phase, state):
+    ticket = Ticket(id='active-owner', run_id='r1', agent_id='data', status='running',
+                    summary='Applying the new resource instruction')
+    hb = HeartbeatRun(id='active-owner-hb', ticket_id=ticket.id, agent_id='data',
+                      driver='mock', model='test', activation_phase=phase)
+    job = InfraInstance(instance_id='old-job', run_id='r1', ticket_id=ticket.id,
+        provider='cluster', status='ready', meta={'resource_request': True,
+            'submission_committed': True, 'scheduler_state': state})
+    session.add_all([ticket, hb, job]); await session.commit()
+    assert await _reconcile_slurm_stage_jobs(session) == (0, 0)
+    await session.refresh(ticket); await session.refresh(job)
+    assert ticket.status == 'running'
+    assert ticket.summary == 'Applying the new resource instruction'
+    assert job.released_at is not None
+    assert not job.meta.get('collect_wakeup_queued')
+    assert not (await session.scalars(select(AgentWakeupRequest).where(
+        AgentWakeupRequest.ticket_id == ticket.id))).all()
+    # Once the activation relinquishes ownership, collection is still possible.
+    hb.finished_at = dt.datetime.now(dt.timezone.utc)
+    ticket.status = 'waiting_external'; await session.commit()
+    assert await _reconcile_slurm_stage_jobs(session) == (0, 1)
+    assert await _reconcile_slurm_stage_jobs(session) == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_poll_refresh_preserves_instruction_supersession(session, monkeypatch):
+    from sqlalchemy import update
+    import zevo.engine.run.scheduler.reconciler as reconciler
+    ticket = Ticket(id='replaced-owner', run_id='r1', agent_id='data', status='running')
+    job = InfraInstance(id='replaced-job', instance_id='old-job', run_id='r1',
+        ticket_id=ticket.id, provider='cluster', status='ready',
+        meta={'resource_request': True, 'submission_committed': True,
+              'scheduler_state': 'COMPLETED'})
+    session.add_all([ticket, job]); await session.commit()
+    original = session.scalars
+    injected = False
+    async def interleave(statement, *args, **kwargs):
+        nonlocal injected
+        if getattr(statement, '_for_update_arg', None) is not None and not injected:
+            injected = True
+            await session.execute(update(InfraInstance).where(InfraInstance.id == job.id)
+                .values(meta={**job.meta, 'superseded_by_instruction_id': 'new-instruction'})
+                .execution_options(synchronize_session=False))
+            await session.commit()
+        return await original(statement, *args, **kwargs)
+    monkeypatch.setattr(session, 'scalars', interleave)
+    assert await reconciler._reconcile_slurm_stage_jobs(session) == (0, 0)
+    await session.refresh(job); await session.refresh(ticket)
+    assert injected
+    assert job.meta['superseded_by_instruction_id'] == 'new-instruction'
+    assert ticket.status == 'running'
+    assert not job.meta.get('collect_wakeup_queued')
+
+
+@pytest.mark.asyncio
+async def test_superseded_stream_event_updates_resource_only(session, monkeypatch):
+    import zevo.engine.run.scheduler.reconciler as reconciler
+    ticket = Ticket(id='stream-replaced', run_id='r1', agent_id='data',
+                    status='waiting_external', summary='Waiting for replacement')
+    job = InfraInstance(id='stream-old', instance_id='123', run_id='r1',
+        ticket_id=ticket.id, provider='cluster', status='provisioning',
+        meta={'resource_request': True, 'submission_committed': True,
+              'superseded_by_instruction_id': 'instruction', 'scheduler_state': 'PENDING'})
+    session.add_all([ticket, job]); await session.commit()
+    monkeypatch.setattr(reconciler, 'get_session_factory',
+                        lambda: async_sessionmaker(session.bind, expire_on_commit=False))
+    assert await reconciler._record_slurm_status_event(row_id=job.id, job_id='123',
+        event='RUNNING', exit_code=None, occurred_at=dt.datetime.now(dt.timezone.utc))
+    await session.refresh(ticket); await session.refresh(job)
+    assert ticket.status == 'waiting_external'
+    assert ticket.summary == 'Waiting for replacement'
+    assert job.meta['superseded_by_instruction_id'] == 'instruction'
+    assert not (await session.scalars(select(TicketMessage).where(
+        TicketMessage.ticket_id == ticket.id))).all()
