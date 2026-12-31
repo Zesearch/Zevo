@@ -85,9 +85,14 @@ async def remote_training_preview(
             return [], "Preview unavailable: the verified dataset reference does not match."
     except (OSError, ValueError):
         return [], "Preview unavailable: the verified dataset receipt is unavailable."
-    cache_key = f"v1\n{receipt.data_signature}\n{receipt.dataset_sha256}\n{dataset_path}"
     if source:
-        cache_key = f"v2\n{cache_key}\n{source}"
+        identity = hashlib.sha256(
+            f"source-index-v3\n{receipt.data_signature}\n{receipt.dataset_sha256}\n{dataset_path}".encode()
+        ).hexdigest()
+        cache = Path(receipt_path).parent / ".dataset-previews" / f"{identity}.json"
+        return await _source_index_preview(dataset_path=dataset_path, identity=identity, cache=cache,
+                                           source=source, counts=source_counts, info=info)
+    cache_key = f"v1\n{receipt.data_signature}\n{receipt.dataset_sha256}\n{dataset_path}"
     identity = hashlib.sha256(cache_key.encode()).hexdigest()
     cache = Path(receipt_path).parent / ".dataset-previews" / f"{identity}.json"
     try:
@@ -131,3 +136,98 @@ async def remote_training_preview(
         # The current response can still show the sample if the cache is unwritable.
         pass
     return rows, ""
+
+
+# One build per dataset per API process, shared by concurrent source/page clicks.
+# The persisted index is shared across processes and remains usable after release.
+_INDEX_TASKS: dict[str, Any] = {}
+
+
+def _load_source_index(path: Path, identity: str):
+    try:
+        body = json.loads(path.read_text(encoding='utf-8'))
+        if body.get('identity') == identity and isinstance(body.get('sources'), dict):
+            return body
+    except (OSError, ValueError, TypeError):
+        pass
+    return None
+
+
+def _select_source(body, source, counts):
+    if counts is not None:
+        counts.update(body.get('source_counts', {}))
+    rows = body.get('sources', {}).get(source, [])
+    if rows:
+        return rows, ''
+    if body.get('unknown_rows') and not body.get('sources'):
+        return [], 'Source provenance is not recorded in this dataset; a per-source preview is unavailable.'
+    if not body.get('complete'):
+        return [], 'Source preview unavailable within the bounded scan. Counts are not yet available.'
+    if source in body.get('source_counts', {}):
+        return [], 'This source exceeds the preview sampling limit.'
+    return [], 'No rows match this source in the prepared dataset.'
+
+
+async def _source_index_preview(*, dataset_path, identity, cache, source, counts, info=None, local=False):
+    import asyncio
+    from zevo.engine import source_preview_reader
+    cached = await asyncio.to_thread(_load_source_index, cache, identity)
+    if cached is not None:
+        return _select_source(cached, source, counts)
+
+    async def build():
+        if local:
+            body = await asyncio.to_thread(source_preview_reader.read_source_index, dataset_path)
+        else:
+            if info is None:
+                return {'error': 'connection'}
+            script = Path(source_preview_reader.__file__).read_text(encoding='utf-8')
+            result = await _ssh(info, shlex.join(['python3', '-c', script, dataset_path]),
+                                timeout_seconds=30, stdout_limit=8_000_000)
+            if not result.get('ok') or result.get('stdout_truncated'):
+                return {'error': 'connection'}
+            try:
+                body = json.loads(result['stdout'])
+            except (ValueError, KeyError):
+                return {'error': 'unreadable'}
+        if not isinstance(body, dict) or not isinstance(body.get('sources', {}), dict):
+            return {'error': 'unreadable'}
+        if not body.get('error'):
+            body['identity'] = identity
+            try:
+                await asyncio.to_thread(_write_json_atomic, cache, body)
+            except OSError:
+                pass
+        return body
+
+    key = str(cache)
+    task = _INDEX_TASKS.get(key)
+    if task is None:
+        task = asyncio.create_task(build())
+        _INDEX_TASKS[key] = task
+        task.add_done_callback(lambda done: _INDEX_TASKS.pop(key, None))
+    body = await asyncio.shield(task)
+    if body.get('error'):
+        reason = {
+            'connection': 'the dataset host could not be reached or the scan timed out',
+            'missing': 'the dataset file is no longer available',
+            'permission': 'the dataset is not readable',
+            'unsupported_format': 'this file format does not support source previews',
+            'format_limit': 'this JSON array exceeds the bounded preview limit',
+            'source_limit': 'the dataset exceeds the source index limit',
+        }.get(body['error'], 'the dataset contains an unreadable or oversized record')
+        return [], f'Preview unavailable: {reason}.'
+    return _select_source(body, source, counts)
+
+
+async def local_training_source_preview(*, dataset_path: str, source: str, source_counts: dict):
+    import asyncio
+    path = Path(dataset_path)
+    try:
+        stat = await asyncio.to_thread(path.stat)
+    except OSError:
+        return [], 'Preview unavailable: the dataset file is not readable.'
+    identity = hashlib.sha256(f'source-index-v3\n{path}\n{stat.st_size}\n{stat.st_mtime_ns}'.encode()).hexdigest()
+    cache = path.parent / '.dataset-previews' / f'{identity}.json'
+    return await _source_index_preview(dataset_path=dataset_path, identity=identity, cache=cache,
+                                       source=source, counts=source_counts, local=True)

@@ -3469,11 +3469,11 @@ class ArtifactDTO(BaseModel):
     role: str
     path: str             # in-container path (used to read the file)
     local_path: str = ""  # where it lives on the host: ./runs/<run-id>/<ticket>/…
-    exists: bool
+    exists: bool | None
     # `exists` describes the WorkProduct's original path. Checkpoints are born
     # on a remote GPU, so that path is not locally probeable even when Registry
     # has retained the champion under the Run's local models directory.
-    availability: Literal["local", "remote", "saved_model", "missing"]
+    availability: Literal["local", "remote", "saved_model", "missing", "unchecked"]
     size_bytes: int
     meta: dict
     created_at: str
@@ -3729,6 +3729,7 @@ def _artifact_availability(
 @router.get("/runs/{run_id}/artifacts", response_model=list[ArtifactDTO])
 async def list_run_artifacts(
     run_id: str, request: Request, db: AsyncSession = Depends(get_db),
+    summary: bool = False,
 ) -> list[ArtifactDTO]:
     """All WorkProducts for tickets on this run, ordered newest-first.
     Includes size + existence flag so the UI can spot deleted artifacts."""
@@ -3737,6 +3738,11 @@ async def list_run_artifacts(
     r = (await db.execute(select(Run).where(Run.id == run_id))).scalar_one_or_none()
     if r is None:
         raise HTTPException(404, f"run {run_id} not found")
+    if summary:
+        from zevo.api.iteration_artifacts import iteration_artifact_summaries
+        return await iteration_artifact_summaries(
+            db, run_id, include_heldout=(r.status in TERMINAL_RUN_STATUSES or is_trusted_ui_request(request)),
+        )
     artifacts_stmt = (
         select(WorkProduct, Ticket)
         .join(Ticket, WorkProduct.ticket_id == Ticket.id)
@@ -3805,6 +3811,7 @@ async def get_artifact_detail(
     meta = dict(wp.meta or {})
     retained, retained_path, retained_exists, retained_size = (
         await _retained_model_for_run(db, run_id)
+        if wp.role == "checkpoint" else (None, None, False, 0)
     )
     availability = _artifact_availability(
         role=wp.role, meta=meta, ticket_iteration=int(tk.iteration or 0),
@@ -3865,6 +3872,8 @@ async def get_artifact_detail(
         # tokenizer). Not "missing"; preview a listing of what's inside.
         preview_kind = "text"
         preview = await run_in_threadpool(_directory_preview, p, size)
+    elif source and wp.role == "training_dataset":
+        pass  # Source-index reader below handles this file once.
     elif wp.role == "predictions":
         # A submission-shaped prediction often contains only `id` and the
         # answer column. That is correct for Evaluation but poor for a human
@@ -3981,6 +3990,7 @@ async def get_artifact_detail(
 
     if (
         not preview_rows
+        and not source
         and availability == "local"
         and p is not None
         and p.is_file()
@@ -3996,24 +4006,16 @@ async def get_artifact_detail(
             preview_columns = []
 
     if source and availability == "local" and wp.role == "training_dataset":
-        from zevo.engine.dataset_preview import _REMOTE_READ
-        import subprocess
-        import sys
-        try:
-            result = await run_in_threadpool(
-                subprocess.run, [sys.executable, "-c", _REMOTE_READ, str(p), source],
-                capture_output=True, text=True, timeout=15, check=True,
-            )
-            sample_body = json.loads(result.stdout)
-            sample = sample_body.get("rows", [])
-            meta["training_source_counts"] = sample_body.get("source_counts", {})
-            preview_total_rows = len(sample)
-            preview_rows = sample[preview_offset:preview_offset + preview_page_size]
-            preview_columns = _preview_columns(preview_rows)
-            preview = "No preview available for this source." if not preview_rows else ""
-        except (OSError, ValueError, subprocess.SubprocessError):
-            preview_rows, preview_columns = [], []
-            preview = "Unable to load this source preview."
+        from zevo.engine.dataset_preview import local_training_source_preview
+        source_counts = {}
+        sample, preview = await local_training_source_preview(
+            dataset_path=str(p), source=source, source_counts=source_counts,
+        )
+        meta["training_source_counts"] = source_counts
+        preview_total_rows = len(sample)
+        preview_rows = sample[preview_offset:preview_offset + preview_page_size]
+        preview_columns = _preview_columns(preview_rows)
+        preview_kind = "jsonl" if sample else "missing"
 
     return ArtifactDetail(
         id=wp.id, ticket_id=wp.ticket_id, role=wp.role, path=wp.path,
