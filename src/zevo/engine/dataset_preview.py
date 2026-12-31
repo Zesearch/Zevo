@@ -29,12 +29,16 @@ def clip(value, depth=0):
         return {str(k)[:200]: clip(v, depth+1) for k,v in list(value.items())[:30]}
     return value
 rows = []
+counts = {}
+selected = sys.argv[2] if len(sys.argv) > 2 else ""
+complete = False
 try:
     with open(sys.argv[1], encoding="utf-8") as source:
         scanned = 0
-        while len(rows) < 100 and scanned < 8*1024*1024:
+        while (selected or len(rows) < 100) and scanned < (512 if selected else 8)*1024*1024:
             line = source.readline(256*1024+1)
             if not line:
+                complete = True
                 break
             scanned += len(line)
             if len(line) > 256*1024:
@@ -44,12 +48,19 @@ try:
             row = json.loads(line)
             if not isinstance(row, dict):
                 raise ValueError("not a record")
+            origin = row.get("source", row.get("dataset_source", row.get("dataset", "")))
+            if isinstance(origin, dict):
+                origin = origin.get("dataset", origin.get("dataset_name", origin.get("name", "")))
+            origin = str(origin or "")
+            counts[origin] = counts.get(origin, 0) + 1
+            if selected and (origin != selected or len(rows) >= 100):
+                continue
             row = clip(row)
             rendered = json.dumps(row, ensure_ascii=False)
             if len(rendered) > 16000:
                 row = {"preview": rendered[:16000] + "…"}
             rows.append(row)
-    print(json.dumps({"rows": rows}, ensure_ascii=False))
+    print(json.dumps({"rows": rows, "source_counts": counts if complete else {}}, ensure_ascii=False))
 except FileNotFoundError:
     print(json.dumps({"error": "missing"}))
 except PermissionError:
@@ -61,7 +72,7 @@ except (ValueError, UnicodeError, OSError, RecursionError):
 
 async def remote_training_preview(
     *, info: InfrastructureDeviceInfo | None, dataset_path: str,
-    receipt_path: str,
+    receipt_path: str, source: str = "", source_counts: dict[str, int] | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     """Read the persisted sample first; backfill old artifacts on first view.
 
@@ -74,21 +85,24 @@ async def remote_training_preview(
             return [], "Preview unavailable: the verified dataset reference does not match."
     except (OSError, ValueError):
         return [], "Preview unavailable: the verified dataset receipt is unavailable."
-    identity = hashlib.sha256(
-        f"v1\n{receipt.data_signature}\n{receipt.dataset_sha256}\n{dataset_path}".encode()
-    ).hexdigest()
+    cache_key = f"v1\n{receipt.data_signature}\n{receipt.dataset_sha256}\n{dataset_path}"
+    if source:
+        cache_key = f"v2\n{cache_key}\n{source}"
+    identity = hashlib.sha256(cache_key.encode()).hexdigest()
     cache = Path(receipt_path).parent / ".dataset-previews" / f"{identity}.json"
     try:
         cached = json.loads(cache.read_text(encoding="utf-8"))
         rows = cached["rows"]
         if cached.get("identity") == identity and isinstance(rows, list) and len(rows) <= 100 \
                 and all(isinstance(row, dict) for row in rows):
+            if source_counts is not None:
+                source_counts.update(cached.get("source_counts", {}))
             return rows, ""
     except (OSError, ValueError, KeyError, TypeError):
         pass
     if info is None:
         return [], "Preview unavailable: no connection to the dataset host is available."
-    command = shlex.join(["python3", "-c", _REMOTE_READ, dataset_path])
+    command = shlex.join(["python3", "-c", _REMOTE_READ, dataset_path, source])
     result = await _ssh(info, command, timeout_seconds=15, stdout_limit=2_000_000)
     if not result.get("ok"):
         return [], "Preview unavailable: the dataset host could not be reached or the read timed out."
@@ -109,8 +123,10 @@ async def remote_training_preview(
             raise ValueError("invalid sample")
     except (ValueError, KeyError, TypeError, AttributeError):
         return [], "Preview unavailable: the remote host returned an invalid sample."
+    if source_counts is not None:
+        source_counts.update(body.get("source_counts", {}))
     try:
-        _write_json_atomic(cache, {"identity": identity, "rows": rows})
+        _write_json_atomic(cache, {"identity": identity, "rows": rows, "source_counts": body.get("source_counts", {})})
     except OSError:
         # The current response can still show the sample if the cache is unwritable.
         pass
